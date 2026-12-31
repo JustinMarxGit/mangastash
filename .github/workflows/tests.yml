@@ -13,9 +13,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Shell scripts
-        run: shellcheck -S warning ct/mangastash.sh install/*.sh install/mangastash-setup install/mangastash-update tools/release.sh
+        run: shellcheck -S warning ct/mangastash.sh install/*.sh install/mangastash-setup install/mangastash-update install/mangastash-control tools/release.sh
       - name: Console
-        run: node --check server/console/console.js && python3 -I tools/embed.py --check
+        run: for f in server/console/js/*.js; do node --check "$f" || exit 1; done && python3 -I tools/embed.py --check
 
   server:
     runs-on: ubuntu-latest

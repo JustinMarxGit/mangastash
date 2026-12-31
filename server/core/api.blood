@@ -81,7 +81,7 @@ priv fn image(book: mangastash.cbz.Book, page: u64) -> http.Response needs { std
     http.Response.bytes(200, move data).with_content_type(mangastash.packer.content_type(book.pages[page].name))
 }
 
-pub layer Server: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, crypto.Crypto } {
+pub layer Server: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, crypto.Crypto, mangastash.control.Control } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/health", HEALTH)?
         b.add(.Post, "/api/ext/login", LOGIN)?
@@ -115,7 +115,7 @@ pub layer Server: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sy
 }
 
 priv fn answer(req: http.Request) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, crypto.Crypto }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, crypto.Crypto, mangastash.control.Control }
     fails { Halt, mangastash.console.Halt, mangastash.accounts.Error, sql.Error }
 {
     let route = req.route_id()

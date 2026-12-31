@@ -11,7 +11,7 @@ pub fn main() -> u8 {
         let port = std.num.parse_u64(args[2]) ?? 8010
         let client = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
         try {
-            provide { sql.sqlite.Open(std.path.join(args[0], "mangastash.db"), .{}), crypto.Unaudited, tls.Disabled, http.DnsLookup, http.Client.Reactor(client), mangastash.web.Native, mangastash.pdf.Poppler, mangastash.api.Server } {
+            provide { sql.sqlite.Open(std.path.join(args[0], "mangastash.db"), .{}), crypto.Unaudited, tls.Disabled, http.DnsLookup, http.Client.Reactor(client), mangastash.web.Native, mangastash.pdf.Poppler, mangastash.control.Nobody, mangastash.api.Server } {
                 mangastash.store.init()?
                 if args[1] == "-" {
                     mangastash.accounts.ensure_admin()?

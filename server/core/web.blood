@@ -4,7 +4,7 @@
 /// server fetches with the system's `curl`. It checks certificates and refuses anything but HTTPS.
 namespace mangastash.web
 
-pub const AGENT: str = "MangaStash/0.2"
+pub const AGENT: str = "MangaStash/0.3"
 
 pub const REFUSED: str = "The source refused the request."
 pub const DISK_FULL: str = "The server's own disk is full. A volume needs about 1 GB free while it is unpacked."

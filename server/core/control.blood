@@ -1,0 +1,84 @@
+/// Asks the root helper (`install/mangastash-control`) for what the server itself isn't allowed to do:
+/// network shares, updates, restarts. The helper checks everything again and knows a fixed list of actions.
+namespace mangastash.control
+
+pub const SOCKET: str = "/run/mangastash.sock"
+pub const MISSING: str = "This copy of MangaStash wasn't put here by its installer, so the console can't manage the machine it runs on."
+
+pub struct Error {
+    /// Shown to the admin.
+    pub why: str,
+    /// There is no helper at all, as on a computer where someone built the server by hand.
+    pub missing: bool,
+}
+
+pub service Control {
+    /// Sends one action with its values and returns the helper's answer, a line of JSON.
+    fn ask(action: str, values: Vec<str>) -> str fails { Error }
+}
+
+priv const ANSWER_MAX: u64 = 512 * 1024
+/// The server answers nobody else while it waits, so the helper has to be quick. Slow work it does after answering.
+priv const PATIENCE: u64 = 10_000_000_000
+
+/// Every action the console may ask for, with how many values it takes.
+pub fn values_of(action: str) -> Option<u64> {
+    match action {
+        "check" | "update" | "packages" | "restart" | "reboot" => .Some(0),
+        "port" | "share-connect" | "share-remove" => .Some(1),
+        "share-nfs" => .Some(2),
+        "share-login" => .Some(3),
+        "share-find" | "share-smb" => .Some(4),
+        _ => .None,
+    }
+}
+
+/// The request as the helper reads it: every value on its own line, so none may hold a line break.
+pub fn request(action: str, values: Vec<str>) -> str fails { Error } {
+    let out = "$action ${values.len()}\n"
+    for value in values {
+        if value.len() > 500 { fail Error { why: "That is too long.", missing: false } }
+        for i in 0..value.len() {
+            if value.byte(i) < 32 || value.byte(i) == 127 { fail Error { why: "That contains a character that can't be used.", missing: false } }
+        }
+        out = "$out$value\n"
+    }
+    out
+}
+
+priv fn silent() -> Error { Error { why: "The part of MangaStash that manages the server isn't answering. Restarting the container usually helps.", missing: false } }
+
+/// Reads up to the first line break.
+priv fn line(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let queue = std.sys.Poll.open() catch { _ => fail silent() }
+    defer std.sys.Poll.close(mut queue) ?? ()
+    std.sys.Poll.register_fd(mut queue, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { _ => fail silent() }
+    let got = std.bytes.Bytes.new()
+    let end = std.sys.Clock.wall().ns + PATIENCE.to_i64()
+    loop {
+        let left = end - std.sys.Clock.wall().ns
+        if left <= 0 || got.len() > ANSWER_MAX { fail silent() }
+        let events: Vec<std.sys.PollEvent> = []
+        let ready = std.sys.Poll.wait(mut queue, mut events, .Some(left.to_u64())) catch { _ => fail silent() }
+        if ready == 0 { continue }
+        let count = std.sys.Net.recv_upto(fd, mut got, 65536) catch { _ => fail silent() }
+        if count == 0 { fail silent() }
+        let seen = got.view_of()
+        if seen[seen.len() - 1] == '\n' { return std.text.from_utf8_lossy(seen) }
+    }
+}
+
+pub layer Helper(path: str): Control needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn ask(action: str, values: Vec<str>) -> str fails { Error } {
+        let text = request(action, values)?
+        let fd = std.sys.Unix.connect(path) catch { _ => fail Error { why: MISSING, missing: true } }
+        defer { std.sys.Net.close(move fd) ?? () }
+        std.sys.Net.send(fd, std.bytes.of_str(text)) catch { _ => fail silent() }
+        line(fd)?
+    }
+}
+
+/// No helper: tests and the development server.
+pub layer Nobody: Control {
+    fn ask(_action: str, _values: Vec<str>) -> str fails { Error } { fail Error { why: MISSING, missing: true } }
+}

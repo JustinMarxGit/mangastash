@@ -1,40 +1,79 @@
-const { chromium } = require(process.env.HOME + "/.npm/_npx/65bab3c2f52548dc/node_modules/playwright");
+// Clicks through the whole console in a browser, against the real server and tools/fake-control.py.
+//   node tools/console-walk.js OUT PORT setup|run     with LIB set to an empty folder. The two parts need a server each.
+const { chromium } = require(process.env.PLAYWRIGHT || process.env.HOME + "/.npm/_npx/65bab3c2f52548dc/node_modules/playwright");
+const assert = require("assert");
+const [,, root, port, part] = process.argv, U = `http://127.0.0.1:${port}/`;
 (async () => {
-  const b = await chromium.launch(); const c = await b.newContext({ viewport: { width: 1280, height: 860 } }); const p = await c.newPage(); p.setDefaultTimeout(8000);
+  const b = await chromium.launch(); const c = await b.newContext({ viewport: { width: 1280, height: 860 } }); const p = await c.newPage(); p.setDefaultTimeout(9000);
   const errs = []; p.on("console", (m) => m.type() === "error" && errs.push(m.text())); p.on("pageerror", (e) => errs.push("PAGE " + e));
-  const root = process.argv[2], U = "http://127.0.0.1:8011/"; const shot = (n) => p.screenshot({ path: `${root}/${n}.png`, fullPage: true });
-  await p.goto(U); await p.waitForSelector("#f-username"); await shot("1-signin");
-  await p.fill("#f-username", "admin"); await p.fill("#f-password", "wrong-password"); await p.click("button.main"); await p.waitForSelector(".wrong:not([hidden])"); console.log("wrong:", await p.locator(".wrong").innerText());
-  await p.fill("#f-password", "mangastash"); await p.click("button.main"); await p.waitForSelector("#f-new"); await shot("2-password");
-  await p.fill("#f-new", "mangastash"); await p.fill("#f-again", "mangastash"); await p.click("button.main"); await p.waitForTimeout(400); console.log("same:", await p.locator(".wrong").innerText());
-  await p.fill("#f-new", "seven wise turnips"); await p.fill("#f-again", "seven wise turnips"); await p.click("button.main");
-  await p.waitForSelector(".ways"); console.log("landed on", p.url()); await shot("3-tour-library");
-  // Folders this computer doesn't have: a standard container with one share
-  await p.route("**/api/admin/folders", (route) => { const { path } = route.request().postDataJSON(); return route.fulfill({ json: { path, folders: path === "/mnt/mangastash" ? ["nas"] : [] } }); });
-  await p.reload(); await p.check("input[value=server]"); await p.waitForSelector("text=Use this folder"); await shot("3-tour-server"); await p.check("input[value=nas]"); await p.click("text=Open nas"); await p.waitForSelector("dialog code:has-text('/mnt/mangastash/nas')"); await p.click("dialog >> text=Cancel"); await p.unroute("**/api/admin/folders"); await p.reload();
-  await p.check("input[value=nas]"); await p.waitForSelector(".detail p"); await shot("3-tour-nas");
-  await p.check("input[value=other]"); await p.click("text=Browse folders"); await p.waitForSelector("dialog .pick button");
-  for (const part of (root + "/media/manga").slice(1).split("/")) await p.getByRole("button", { name: part, exact: true }).click(); await p.waitForFunction((want) => document.querySelector("dialog code").textContent === want, root + "/media/manga"); await shot("4-picker"); await p.click("text=Use this folder");
-  await p.waitForSelector("text=The folder has no manga yet"); await shot("3-tour-saved"); await p.click("text=Next: who reads");
-  await p.click("text=Add someone"); await p.fill("#f-username", "friend"); await p.click("text=Make one up"); await p.click("text=Add person"); await p.waitForSelector("text=Login for friend"); console.log("next:", await p.locator(".go").innerText()); await shot("3-tour-people"); await p.click("text=Done >> nth=-1"); await p.goto(U + "#setup-3"); await p.waitForSelector(".qr"); await shot("3-tour-phone");
-  await p.reload(); await p.waitForSelector(".qr"); console.log("kept its place:", p.url()); await p.goto(U + "#setup"); await p.waitForSelector("text=Who is going to read?"); console.log("continues at", p.url());
-  await p.goto(U + "#downloads"); await p.waitForSelector(".steps li.done"); await p.waitForTimeout(1500); console.log("steps done:", await p.locator(".steps li.done").count()); await shot("5-start");
-  await p.goto(U + "#library"); await p.fill("#f-outside", root + "/media/manga"); await p.click("button.main"); await p.waitForTimeout(400); console.log("nested:", await p.locator("form .wrong").innerText()); await p.fill("#f-outside", root + "/media/other"); await p.click("button.main"); await p.waitForSelector("#said:has-text('Folders saved')");
-  await p.goto(U + "#library"); await p.click("text=Look for new files"); await p.waitForSelector("text=Nothing new"); console.log("look:", await p.locator("#page [role=status]").innerText());
-  await p.goto(U + "#people"); await p.waitForSelector("#f-role"); await p.fill("#f-username", "reader"); await p.click("text=Make one up >> nth=-1"); const pw = await p.inputValue("#f-password"); await p.click("text=Add person"); await p.waitForSelector("text=Login for reader"); await p.click(".note button.main"); await p.waitForSelector("#said:has-text('Copied')"); await shot("12-handover"); await p.click("text=Done");
+  const shot = (n) => p.screenshot({ path: `${root}/${n}.png`, fullPage: true });
+  const see = (text) => p.waitForSelector(`text=${text}`), go = (hash) => p.goto(U + "#" + hash), said = (text) => p.waitForSelector(`#said:has-text("${text}")`);
+  const button = (name) => p.getByRole("button", { name, exact: true });
   const phone = async (path, opt) => (await fetch(U + "api/ext/" + path, opt)).json();
-  await p.goto(U + "#setup-3"); await p.waitForSelector("text=Waiting for a phone");
-  const { token } = await phone("login", { method: "POST", body: JSON.stringify({ username: "reader", password: pw, device: "Pixel 9" }) }); const h = { Authorization: "Bearer " + token };
-  await p.waitForSelector("text=Connected: Pixel 9"); await p.click("text=Next: first chapter"); await p.waitForSelector("text=Waiting for a download"); await shot("3-tour-chapter");
-  const chapters = (await phone("series/1", { headers: h })).chapters; console.log("chapters", chapters.length);
-  for (const n of ["1", "2", "3"]) await phone(`chapters/${chapters.find((x) => x.number === n).id}/prepare`, { method: "POST", headers: h, body: "{}" });
-  await p.waitForSelector("text=It works", { timeout: 60000 }).catch(() => {}); await p.waitForSelector(".go:has-text('Finish')", { timeout: 60000 }); await shot("3-tour-works"); await p.click(".go:has-text('Finish')"); await p.waitForSelector("text=Your server is ready"); await shot("3-tour-done"); await p.setViewportSize({ width: 390, height: 844 }); await p.goto(U + "#setup-3"); await p.waitForSelector("text=Connected"); await shot("3-tour-mobile"); console.log("tour sideways scroll:", await p.evaluate(() => document.documentElement.scrollWidth > innerWidth)); await p.setViewportSize({ width: 1280, height: 860 });
-  for (const n of ["4", "5"]) await phone(`chapters/${chapters.find((x) => x.number === n).id}/prepare`, { method: "POST", headers: h, body: "{}" });
-  await p.goto(U + "#people"); await p.reload(); await p.waitForSelector("text=Manage reader"); await p.click("text=Manage reader"); await p.getByRole("button", { name: "Block", exact: true }).click(); await p.waitForSelector("#said:has-text('is blocked')"); await p.getByRole("button", { name: "Unblock" }).click(); await p.waitForSelector("#said:has-text('can sign in again')"); await shot("6-people");
-  await p.click("#tabs >> text=Downloads"); await p.waitForSelector(".strip"); await p.waitForFunction(() => document.querySelectorAll(".strip .in").length >= 3); for (let i = 0; i < 4; i++) { await p.waitForTimeout(430); await p.screenshot({ path: `${root}/7-spin${i}.png` }); }
-  await p.emulateMedia({ colorScheme: "dark" }); await p.waitForTimeout(300); await p.screenshot({ path: `${root}/9-dark.png` }); await p.emulateMedia({ colorScheme: "light" });
-  await p.waitForSelector("text=All caught up", { timeout: 60000 }); await p.waitForTimeout(3500); await shot("11-done");
-  await p.setViewportSize({ width: 390, height: 844 }); await p.waitForTimeout(400); await shot("8-phone");
-  console.log("sideways scroll:", await p.evaluate(() => document.documentElement.scrollWidth > innerWidth));
-  console.log("errors:", errs); await b.close();
-})().catch((e) => { console.error(e); process.exit(1); });
+  p.on("dialog", (d) => d.accept());
+
+  const signIn = async (password) => { await p.goto(U); await p.fill("#f-username", "admin"); await p.fill("#f-password", password); await button("Sign in").click(); };
+  await signIn("wrong-password"); await see("Wrong username or password");
+  await p.fill("#f-password", "mangastash"); await button("Sign in").click(); await p.waitForSelector("#f-new");
+  await p.fill("#f-new", "mangastash"); await p.fill("#f-again", "mangastash"); await button("Save and continue").click(); await p.waitForSelector(".wrong:not([hidden])");
+  await p.fill("#f-new", "seven wise turnips"); await p.fill("#f-again", "seven wise turnips"); await button("Save and continue").click();
+
+  if (part === "setup") {
+    await see("Where should your manga live?"); assert(p.url().endsWith("#setup-1"));
+    // A NAS that isn't there, a wrong password, then the right one
+    await p.check("input[value=nas]");
+    await p.fill("#f-address", "192.168.1.99"); await button("Show its folders").click(); await see("Nothing answered at 192.168.1.99");
+    await p.fill("#f-address", "\\\\192.168.1.10\\stuff"); await p.fill("#f-user", "me"); await p.fill("#f-password", "wrong"); await button("Show its folders").click(); await see("didn't accept that username");
+    assert.equal(await p.inputValue("#f-user"), "me", "typed values stay after an error");
+    await p.fill("#f-password", "right"); await button("Show its folders").click(); await see("192.168.1.10 shares these folders"); await shot("nas-folders");
+    await button("Back").click(); assert.equal(await p.inputValue("#f-address"), "192.168.1.10"); await button("Show its folders").click();
+    await p.check("input[value='Data Store']"); await button("Connect this folder").click(); await see("It is in /mnt/mangastash/datastore"); await shot("nas-connected");
+    // This computer has no /mnt/mangastash, so the test's own folder stands in for the share
+    await p.route("**/api/admin/folders", (r) => { const path = r.request().postDataJSON().path; return path.startsWith("/mnt/mangastash") ? r.continue({ postData: JSON.stringify({ path: process.env.LIB }) }) : r.continue(); });
+    await button("Choose a folder on datastore").click(); await p.waitForSelector("dialog code:has-text('/')"); await p.waitForTimeout(300); await button("Use this folder").click();
+    await see("The folder has no manga yet"); await p.click("text=Next: who reads");
+    await p.click("summary:has-text('Add someone')"); await p.fill("#f-username", "friend"); await button("Make one up").click(); const pw = await p.inputValue("#f-password"); await button("Add person").click(); await see("Login for friend"); await shot("people-tour");
+    await go("setup-3"); await see("Waiting for a phone"); await p.reload(); await see("Waiting for a phone");
+    const { token } = await phone("login", { method: "POST", body: JSON.stringify({ username: "friend", password: pw, device: "Pixel 9" }) });
+    await see("Connected: Pixel 9"); await p.click("text=Next: first chapter"); await see("Waiting for a download to start");
+    const h = { Authorization: "Bearer " + token }; const list = (await phone("library", { headers: h })).series; const carrot = list.find((s) => s.title.startsWith("Pepper")).id;
+    const { chapters } = await phone(`series/${carrot}`, { headers: h }); await phone(`chapters/${chapters.find((x) => x.number === "1").id}/prepare`, { method: "POST", headers: h, body: "{}" });
+    await p.waitForSelector("text=It works", { timeout: 60000 }); await p.click("text=Finish"); await see("Your server is ready"); await shot("tour-done"); await p.click("text=Open the library"); await see("On your server");
+    // Storage
+    await go("storage"); await see("datastore"); await see("free of 8.0 TB"); await button("Look for new files").click(); await see("Nothing new");
+    await p.click("summary:has-text('Change datastore')"); await p.fill("#f-u-datastore", "x"); await p.fill("#f-w-datastore", "y"); await button("Use this login").click(); await see("The old login is still in place");
+    await p.click("text=Connect another folder"); await p.check("input[value=nfs]"); assert(!(await p.isVisible("#f-user")), "NFS has no login"); await p.fill("#f-address", "192.168.1.10"); await button("Type the folder's name instead").click();
+    await p.fill("#f-typed", "pool/media"); await button("Connect this folder").click(); await see("Start the folder with a /"); await p.fill("#f-typed", "/mnt/pool/media"); await button("Connect this folder").click(); await see("It is in /mnt/mangastash/media"); await shot("nas-second");
+    await p.click("main a.go:has-text('Back to Storage')"); await p.click("summary:has-text('Change media')"); await button("Disconnect").last().click(); await said("Removed media");
+  } else {
+    await see("Where should your manga live?");
+    await p.evaluate((library) => api("POST", "settings", { library, outside: "" }), process.env.LIB);
+    // Library
+    await go("library"); await p.waitForFunction(async () => (await api("GET", "series")).series.length > 1, null, { polling: 500, timeout: 20000 }); await p.reload(); await p.click(".shelf a:has-text('Pepper')"); await see("Chapter 39");
+    await p.getByRole("button", { name: "Download Chapter 1", exact: true }).click(); await p.getByRole("button", { name: "Download Chapter 2", exact: true }).click(); await p.getByRole("button", { name: "Download Chapter 3", exact: true }).click(); await p.getByRole("button", { name: "Download Chapter 5", exact: true }).click();
+    await p.getByRole("button", { name: "Don't download Chapter 5" }).click(); await p.getByRole("button", { name: "Download Chapter 5", exact: true }).waitFor(); await p.waitForSelector("#news a:has-text('Getting Pepper')");
+    await go("downloads"); await p.waitForSelector(".strip"); await p.waitForFunction(() => document.querySelectorAll(".strip .in").length >= 2);
+    // Server: an update waits, its notes show, the button says how it is going
+    await p.waitForSelector("#news a:has-text('9.9.9 is ready')", { timeout: 20000 }); await p.click("#news a:has-text('9.9.9 is ready')"); await see("Import folder."); await button("Update to 9.9.9").click(); await see("Installing"); assert(await button("Restart MangaStash").isDisabled(), "nothing else starts during an update"); await said("now on 9.9.9");
+    await see("Something stuck?"); await button("Restart MangaStash").click(); await p.waitForSelector(".note:has-text('Done.')"); await button("Install Debian updates").click(); await p.waitForSelector(".note:has-text('Installed 4 Debian updates')");
+    await p.click("summary:has-text('Show the log')"); await p.waitForSelector("pre:has-text('listens on port')");
+    // People and account
+    await go("people"); await p.fill("#f-username", "reader"); await button("Make one up").last().click(); await button("Add person").click(); await see("Login for reader"); await button("Done").click(); await p.click("summary:has-text('Manage reader')"); await button("Block").click(); await said("is blocked"); await button("Unblock").click(); await said("can sign in again"); await button("Remove").click(); await p.waitForSelector("summary:has-text('Manage reader')", { state: "detached" });
+    await p.goBack(); await see("Something stuck?");
+    await go("downloads"); await p.waitForSelector("text=All caught up", { timeout: 45000 });
+    // Every page, narrow and wide, light and dark, measured
+    const probe = process.env.PROBE; const pages = ["library", "downloads", "storage", "storage/nas", "people", "server", "account", "setup-1", "setup-3", "setup-5"];
+    await p.emulateMedia({ reducedMotion: "reduce" });
+    for (const dark of [false, true]) for (const width of [320, 1280]) {
+      await p.emulateMedia({ colorScheme: dark ? "dark" : "light" }); await p.setViewportSize({ width, height: 860 });
+      for (const name of pages) {
+        await go(name); await p.waitForTimeout(350);
+        assert(!(await p.evaluate(() => document.documentElement.scrollWidth > innerWidth)), `${name} scrolls sideways at ${width}`);
+        if (probe) { const r = await p.evaluate(`(() => { ${require("fs").readFileSync(probe, "utf8")}; return (window.unslopProbe || unslopProbe)({ vocab: [] }); })()`); console.log(dark ? "dark" : "light", width, name, JSON.stringify(r).slice(0, 1500)); }
+      }
+    }
+    await go("account"); await button("Sign out of this browser").click(); await see("Can't sign in?");
+  }
+  console.log(part, "passed. Browser errors:", errs.filter((e) => !/40[019]|503/.test(e)));
+  await b.close();
+})().catch(async (e) => { console.error(part, e.message.split("\n").slice(0, 6).join("\n"), e.stack.match(/console-walk.js:\d+/)); process.exit(1); });

@@ -31,6 +31,12 @@ priv const ADD_USER: u32 = 141
 priv const CHANGE_USER: u32 = 142
 priv const REMOVE_USER: u32 = 143
 priv const REMOVE_DEVICE: u32 = 144
+priv const SHELF: u32 = 150
+priv const SERIES: u32 = 151
+priv const GET_SERIES: u32 = 152
+priv const SERVER: u32 = 160
+priv const SERVER_DO: u32 = 161
+priv const LOG: u32 = 162
 
 priv const COOKIE: str = "mangastash"
 priv const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src data:; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
@@ -78,6 +84,31 @@ priv struct Job { id: i64, series_id: i64, series: str, number: str, title: str,
 @derive(std.Json)
 priv struct Activity { library: str, now: i64, series: i64, chapters: i64, phones: i64, jobs: Vec<Job>, recent: Vec<Job> }
 
+/// One series on the shelf. `known` counts every chapter there is, `here` the ones in the library.
+@derive(std.Json, sql.Row)
+priv struct Volume { id: i64, title: str, author: str, volumes: bool, known: i64, here: i64, coming: i64 }
+
+@derive(std.Json)
+priv struct Shelf { series: Vec<Volume> }
+
+@derive(std.Json, sql.Row)
+priv struct About { id: i64, title: str, author: str, description: str, folder: str }
+
+@derive(std.Json, sql.Row)
+priv struct Part { id: i64, number: str, title: str, state: str, error: str, done: i64, total: i64, source: str }
+
+@derive(sql.Row)
+priv struct Known { id: i64 }
+
+@derive(std.Json)
+priv struct Whole { series: About, chapters: Vec<Part> }
+
+@derive(std.Json)
+priv struct Action { action: str, values: Vec<str> }
+
+@derive(std.Json)
+priv struct NoHelper { error: str, missing: bool }
+
 @derive(std.Json)
 priv struct Done { ok: bool }
 
@@ -106,6 +137,12 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/admin/users/{id}", CHANGE_USER)?
     b.add(.Delete, "/api/admin/users/{id}", REMOVE_USER)?
     b.add(.Delete, "/api/admin/devices/{id}", REMOVE_DEVICE)?
+    b.add(.Get, "/api/admin/series", SHELF)?
+    b.add(.Get, "/api/admin/series/{id}", SERIES)?
+    b.add(.Post, "/api/admin/series/{id}/download", GET_SERIES)?
+    b.add(.Get, "/api/admin/server", SERVER)?
+    b.add(.Post, "/api/admin/server", SERVER_DO)?
+    b.add(.Get, "/api/admin/log", LOG)?
 }
 
 /// The console token in the request's cookies, or "".
@@ -135,7 +172,7 @@ priv fn id_of(req: http.Request) -> i64 fails { Halt } {
 }
 
 pub fn answer(req: http.Request) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, crypto.Crypto }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, crypto.Crypto, mangastash.control.Control }
     fails { Halt, mangastash.accounts.Error, sql.Error }
 {
     let route = req.route_id()
@@ -143,7 +180,7 @@ pub fn answer(req: http.Request) -> http.Response
     if route == STYLE { return asset(mangastash.console_files.STYLE, "text/css") }
     if route == SCRIPT { return asset(mangastash.console_files.SCRIPT, "text/javascript") }
 
-    let reading = route == HELLO || route == DOWNLOADS || route == SETTINGS || route == USERS
+    let reading = route == HELLO || route == DOWNLOADS || route == SETTINGS || route == USERS || route == SHELF || route == SERIES || route == SERVER || route == LOG
     if !reading && req.header("x-mangastash") is .None { fail stop(403, "That request did not come from the console.") }
 
     if route == LOGIN {
@@ -176,7 +213,7 @@ pub fn answer(req: http.Request) -> http.Response
 }
 
 priv fn admin(req: http.Request, route: u32, user: mangastash.accounts.User) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, crypto.Crypto }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, crypto.Crypto, mangastash.control.Control }
     fails { Halt, mangastash.accounts.Error, sql.Error }
 {
     if route == DOWNLOADS { return activity()? }
@@ -220,6 +257,27 @@ priv fn admin(req: http.Request, route: u32, user: mangastash.accounts.User) -> 
         return folders(body.path)?
     }
     if route == USERS { return people()? }
+    if route == SHELF {
+        return http.Response.json(200, Shelf { series: sql"SELECT series.id AS id, series.title AS title, author, max(number) = '' AS volumes, count(chapters.id) AS known, coalesce(sum(state = 'ready'), 0) AS here, coalesce(sum(state IN ('queued', 'working')), 0) AS coming FROM series JOIN chapters ON chapters.series_id = series.id GROUP BY series.id ORDER BY series.title".query_as<Volume>()? })
+    }
+    if route == SERIES { return whole(id_of(req)?)? }
+    if route == GET_SERIES {
+        if mangastash.settings.get("library")?.is_empty() { fail stop(409, "Choose a library folder on the Storage page first.") }
+        let id = id_of(req)?
+        for chapter in sql"SELECT id FROM chapters WHERE series_id = $id AND state IN ('remote', 'failed') AND source != '' ORDER BY sort".query_as<Known>()? { mangastash.downloads.prepare(chapter.id)? }
+        return whole(id)?
+    }
+    if route == SERVER { return helper("status", [mangastash.settings.get("library")?]) }
+    if route == LOG { return helper("log", []) }
+    if route == SERVER_DO {
+        let body = req.json<Action>() catch { _ => fail stop(400, "Send an action and its values.") }
+        let .Some(count) = mangastash.control.values_of(body.action) else { fail stop(400, "The server doesn't know that action.") }
+        if body.values.len() != count { fail stop(400, "Fill in every field.") }
+        if body.action == "share-remove" && mangastash.settings.inside(mangastash.settings.get("library")?, "/mnt/mangastash/${body.values[0]}") {
+            fail stop(409, "Your library is on this share. Choose another library folder first.")
+        }
+        return helper(body.action, body.values.clone())
+    }
     if route == ADD_USER {
         let body = req.json<NewUser>() catch { _ => fail stop(400, "Send a username, password and role.") }
         let _ = mangastash.accounts.create(body.username, body.password, body.role)?
@@ -241,6 +299,22 @@ priv fn admin(req: http.Request, route: u32, user: mangastash.accounts.User) -> 
     if !body.role.is_empty() { mangastash.accounts.set_role(id, body.role)? }
     if !body.active.is_empty() { mangastash.accounts.set_disabled(id, body.active == "no")? }
     people()?
+}
+
+/// The helper's answer, passed on as it is. Its own refusals are errors here too.
+priv fn helper(action: str, values: Vec<str>) -> http.Response needs { mangastash.control.Control } {
+    try {
+        let said = mangastash.control.Control.ask(action, values)?
+        http.Response.text(if said.starts_with("{\"error\"") { 409 } else { 200 }, said).with_content_type("application/json").with_header("Cache-Control", "no-store")
+    } catch {
+        mangastash.control.Error { why, missing } => http.Response.json(503, NoHelper { error: why, missing }),
+    }
+}
+
+priv fn whole(id: i64) -> http.Response needs { sql.Db } fails { Halt, sql.Error } {
+    let .Some(series) = sql"SELECT id, title, author, description, folder FROM series WHERE id = $id".query_opt<About>()? else { fail stop(404, "That series isn't here any more.") }
+    let chapters = sql"SELECT id, number, title, state, error, done, total, source FROM chapters WHERE series_id = $id ORDER BY sort, id".query_as<Part>()?
+    http.Response.json(200, Whole { series, chapters })
 }
 
 priv fn state_name(library: str) -> str needs { std.sys.Fs } {

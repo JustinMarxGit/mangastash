@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# What the web console may do as root, and nothing else. systemd starts this for every connection
+# to /run/mangastash.sock, which only root and the mangastash user can open.
+#
+# A request is "ACTION COUNT" on the first line, then COUNT lines, one for each value. The answer is
+# one line of JSON. Work that takes longer goes on after the answer: "status" says how it is going.
+set -uo pipefail
+export LC_ALL=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN=/run/mangastash
+APP=/opt/mangastash
+SETTINGS=/etc/mangastash/mangastash.env
+SETUP=/usr/local/bin/mangastash-setup
+mkdir -p "$RUN"
+
+# text → a JSON string
+quote() {
+    local s
+    s="$(iconv -c -f UTF-8 -t UTF-8 <<<"$1" | tr -d '\000-\010\013-\037\177')"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
+    printf '"%s"' "${s//$'\n'/\\n}"
+}
+number() { [[ $1 =~ ^[0-9]{1,18}$ ]] && echo "$1" || echo 0; }
+answer() { printf '%s\n' "$1"; exec </dev/null >/dev/null; }
+refuse() { answer "{\"error\":$(quote "$1")}"; exit 0; }
+setting() { sed -n "s/^$1=//p" "$SETTINGS" | tail -n 1; }
+plain() { sed -u -e 's/\x1b\[[0-9;]*m//g' -e 's/^[ ✓✗…!]*//'; }
+
+# One job at a time. It is written down so the console can follow it, also after a restart
+job() { # STATE MESSAGE [ITEMS as JSON]
+    printf '{"id":%s,"action":%s,"about":%s,"state":"%s","message":%s,"items":%s}\n' \
+        "$started" "$(quote "$action")" "$(quote "${about:-}")" "$1" "$(quote "$2")" "${3:-[]}" >"$RUN/job.new"
+    mv "$RUN/job.new" "$RUN/job"
+}
+begin() { # MESSAGE
+    exec 9>"$RUN/lock"
+    flock -n 9 || refuse "The server is still busy with something else. Try again when that is done."
+    started="$(date +%s%N)"
+    job running "$1"
+    answer "{\"job\":$started}"
+}
+# Runs a command whose last line of text says how it went; 3 means it worked, with a catch
+tell() {
+    local out status
+    out="$("$@" 2>&1 9>&-)"
+    status=$?
+    case $status in
+        0) job "done" "$out" ;;
+        3) job careful "$out" ;;
+        *) job failed "${out:-It stopped without saying why.}" ;;
+    esac
+}
+
+healthy() {
+    local i
+    for ((i = 0; i < 30; i++)); do
+        curl -fs -m 2 "http://127.0.0.1:$1/api/health" >/dev/null && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# "total free" of the disk a folder is on. A share that hangs must not hang this too
+disk() {
+    local total=0 free=0
+    read -r -t 2 total free < <(df -B1 --output=size,avail -- "$1" 2>/dev/null </dev/null 9>&- | tail -n 1)
+    printf '{"total":%s,"free":%s}' "$(number "${total:-0}")" "$(number "${free:-0}")"
+}
+
+status() { # LIBRARY
+    local shares="" name state kind address job='null' latest='null' library='null' total free
+    while IFS=$'\t' read -r name state kind address; do
+        [[ -n $name ]] || continue
+        shares+="${shares:+,}{\"name\":$(quote "$name"),\"state\":\"$state\",\"kind\":\"$kind\",\"address\":$(quote "$address")}"
+    done < <("$SETUP" --shares)
+    if [[ -f $RUN/job ]]; then
+        job="$(<"$RUN/job")"
+        # Whoever was doing it is gone: the lock is free but it never said "done"
+        if [[ $job == *'"state":"running"'* ]] && (flock -n 9) 9>"$RUN/lock"; then
+            job="$(<"$RUN/job")"
+            job="${job/\"state\":\"running\"/\"state\":\"failed\"}"
+        fi
+    fi
+    [[ ! -f $RUN/latest ]] || latest="$(<"$RUN/latest")"
+    [[ $1 != /* ]] || library="$(disk "$1")"
+    total="$(awk '/^MemTotal/ {print $2 * 1024}' /proc/meminfo)"
+    free="$(awk '/^MemAvailable/ {print $2 * 1024}' /proc/meminfo)"
+    printf '{"version":%s,"port":%s,"addresses":[%s],"up":%s,"memory":{"total":%s,"free":%s},"disk":%s,"library":%s,"shares":[%s],"latest":%s,"job":%s}' \
+        "$(quote "$(<"$APP/VERSION")")" "$(number "$(setting MANGASTASH_PORT)")" \
+        "$(hostname -I | tr ' ' '\n' | grep -E '^[0-9.]+$' | sed 's/.*/"&"/' | paste -sd,)" \
+        "$(cut -d. -f1 /proc/uptime)" "$(number "$total")" "$(number "$free")" "$(disk /var/lib/mangastash)" "$library" "$shares" "$latest" "$job"
+}
+
+check() {
+    local out version notes error=""
+    if out="$(mangastash-update --newest 2>&1)"; then
+        version="$(head -n 1 <<<"$out")"
+        notes="$(tail -n +2 <<<"$out")"
+    else
+        version="" notes="" error="$(plain <<<"$out" | tail -n 1)"
+    fi
+    printf '{"version":%s,"notes":%s,"error":%s,"checked":%s}\n' "$(quote "$version")" "$(quote "$notes")" "$(quote "$error")" "$(date +%s)" >"$RUN/latest.new"
+    mv "$RUN/latest.new" "$RUN/latest"
+}
+
+update() {
+    local line last="" status
+    while IFS= read -r line; do
+        [[ $line != exit:* ]] || { status="${line#exit:}"; continue; }
+        [[ -z $line ]] || { last="$line"; job running "$line"; }
+    done < <(mangastash-update -y 2>&1 9>&- | plain; echo "exit:${PIPESTATUS[0]}")
+    if [[ ${status:-1} == 0 ]]; then check; job "done" "$last"; else job failed "$last"; fi
+}
+
+change_port() {
+    local new=$1 old
+    old="$(setting MANGASTASH_PORT)"
+    sed -i "s/^MANGASTASH_PORT=.*/MANGASTASH_PORT=$new/" "$SETTINGS"
+    systemctl restart mangastash.service
+    if healthy "$new"; then job "done" "MangaStash now answers on port $new."; return; fi
+    sed -i "s/^MANGASTASH_PORT=.*/MANGASTASH_PORT=$old/" "$SETTINGS"
+    systemctl restart mangastash.service
+    job failed "MangaStash couldn't start on port $new, so it is back on $old."
+}
+
+packages() {
+    local out count
+    out="$(apt-get update -qq 2>&1 9>&-)" || { job failed "Couldn't read Debian's package lists. $(tail -n 1 <<<"$out")"; return; }
+    count="$(apt-get -s -qq upgrade --with-new-pkgs 2>/dev/null | grep -c '^Inst')"
+    if ((count == 0)); then job "done" "Debian is already up to date."; return; fi
+    job running "Installing $count Debian updates"
+    if out="$(DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq --with-new-pkgs -o Dpkg::Options::=--force-confold 2>&1 9>&-)"; then
+        job "done" "Installed $count Debian updates. Restart the container when it suits you, so everything uses them."
+    else
+        job failed "Debian's updates stopped. $(tail -n 1 <<<"$out")"
+    fi
+}
+
+find_shares() { # smb|nfs ADDRESS USER PASSWORD
+    local out items="" line
+    if [[ $1 == smb ]]; then
+        if [[ -n $3 ]]; then
+            out="$(timeout 20 smbclient -g -L "//$2" -A <(printf 'username=%s\npassword=%s\n' "$3" "$4") 2>&1 9>&-)"
+        else
+            out="$(timeout 20 smbclient -g -N -L "//$2" 2>&1 9>&-)"
+        fi
+        while IFS='|' read -r kind line _; do
+            [[ $kind == Disk && $line != *'$' ]] && items+="${items:+,}$(quote "$line")"
+        done <<<"$out"
+    else
+        out="$(timeout 20 showmount --no-headers -e "$2" 2>&1 9>&-)" &&
+            while read -r line; do line="${line% *}"; [[ $line != /* ]] || items+="${items:+,}$(quote "${line%"${line##*[![:space:]]}"}")"; done <<<"$out"
+    fi
+    if [[ -n $items ]]; then job "done" "Found" "[$items]"; return; fi
+    case "$out" in
+        *LOGON_FAILURE* | *WRONG_PASSWORD*) job failed "The NAS didn't accept that username and password." ;;
+        *ACCOUNT_*) job failed "The NAS has blocked or locked that user." ;;
+        *ACCESS_DENIED*) job failed "The NAS wants a username and password before it lists its folders." ;;
+        *UNREACHABLE* | *REFUSED* | *TIMEOUT* | *NOT_FOUND* | *"timed out"* | *refused* | *"Unknown host"* | *"Name or service"* | "")
+            job failed "Nothing answered at $2. Check the address, that the NAS is on, and that this kind of sharing is switched on there." ;;
+        *) job failed "The NAS answered, but showed no shared folders. Type the folder's name yourself instead." ;;
+    esac
+}
+
+host() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,250}[A-Za-z0-9])?$ ]]; }
+
+IFS=' ' read -r -t 5 action count || exit 0
+[[ ${count:-} =~ ^[0-6]$ ]] || refuse "That request makes no sense."
+values=()
+for ((i = 0; i < count; i++)); do
+    IFS= read -r -t 5 value || refuse "That request is not complete."
+    values+=("$value")
+done
+want() { ((count == $1)) || refuse "That request makes no sense."; }
+about="${values[0]:-}"
+
+case "$action" in
+    status) want 1; answer "$(status "${values[0]}")" ;;
+    log) want 0; answer "{\"log\":$(quote "$(journalctl -u mangastash.service -n 200 -o short-iso --no-hostname --no-pager -q 2>/dev/null | cut -c1-400)")}" ;;
+    check) want 0; answer '{"ok":true}'; exec 9>"$RUN/check.lock"; flock -n 9 && check ;;
+    update) want 0; begin "Looking for the newest version"; update ;;
+    packages) want 0; begin "Asking Debian what is new"; packages ;;
+    restart)
+        want 0; begin "Restarting MangaStash"; sleep 1
+        systemctl restart mangastash.service
+        if healthy "$(setting MANGASTASH_PORT)"; then job "done" "MangaStash has restarted."; else job failed "MangaStash didn't come back. See its log."; fi ;;
+    reboot) want 0; begin "Restarting the container"; sleep 1; job "done" "The container has restarted."; systemctl reboot ;;
+    port)
+        want 1
+        [[ ${values[0]} =~ ^[0-9]{4,5}$ ]] && ((values[0] >= 1024 && values[0] < 65536)) || refuse "Pick a port from 1024 to 65535."
+        [[ ${values[0]} != "$(setting MANGASTASH_PORT)" ]] || refuse "MangaStash already uses that port."
+        ! (: <"/dev/tcp/127.0.0.1/${values[0]}") 2>/dev/null || refuse "Another program on the server already uses that port."
+        begin "Moving to port ${values[0]}"; sleep 1; change_port "${values[0]}" ;;
+    share-find)
+        want 4
+        [[ ${values[0]} =~ ^(smb|nfs)$ ]] || refuse "Pick what kind of share it is."
+        host "${values[1]}" || refuse "Write the NAS's address like 192.168.1.10 or nas.home, without slashes."
+        about="${values[1]}"; begin "Asking ${values[1]} for its shared folders"; find_shares "${values[@]}" ;;
+    share-smb) want 4; begin "Connecting"; tell "$SETUP" --add-smb "${values[@]:0:3}" <<<"${values[3]}" ;;
+    share-nfs) want 2; begin "Connecting"; tell "$SETUP" --add-nfs "${values[@]}" ;;
+    share-login) want 3; begin "Connecting with the new login"; tell "$SETUP" --login "${values[@]:0:2}" <<<"${values[2]}" ;;
+    share-connect) want 1; begin "Connecting"; tell "$SETUP" --connect "${values[0]}" ;;
+    share-remove) want 1; begin "Disconnecting"; tell "$SETUP" --remove "${values[0]}" ;;
+    *) refuse "The console asked for something this server doesn't know." ;;
+esac

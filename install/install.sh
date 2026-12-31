@@ -50,7 +50,7 @@ fi
 info "Installing system packages"
 export DEBIAN_FRONTEND=noninteractive
 quiet apt-get update
-quiet apt-get install -y --no-install-recommends ca-certificates curl cifs-utils nfs-common poppler-utils unzip whiptail
+quiet apt-get install -y --no-install-recommends ca-certificates curl cifs-utils nfs-common poppler-utils smbclient unzip whiptail
 ok "System packages"
 
 info "Downloading MangaStash"
@@ -85,5 +85,4 @@ ok "MangaStash is running"
 echo
 echo -e " ${GN}MangaStash is installed.${CL} Open ${BL}http://$(hostname -I | awk '{print $1}'):$PORT${CL}"
 echo "   Sign in as admin with the password mangastash. You choose your own right after."
-echo "   Connect a NAS with: mangastash-setup"
-echo "   Update later with:  mangastash-update"
+echo "   The rest, from your NAS to updates, is done in that console."

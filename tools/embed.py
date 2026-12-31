@@ -9,9 +9,12 @@ root = pathlib.Path(__file__).resolve().parent.parent / "server"
 console = root / "console"
 target = root / "core" / "console_files.blood"
 
+# One script in the end. The order matters only for shell, which starts everything
+SCRIPTS = ["base", "account", "library", "downloads", "storage", "people", "server", "tour", "shell"]
+
 style = (console / "console.css").read_text()
 style = re.sub(r"url\((fonts/[\w.]+)\)", lambda m: "url(data:font/woff2;base64," + base64.b64encode((console / m[1]).read_bytes()).decode() + ")", style)
-files = {"PAGE": (console / "index.html").read_text(), "STYLE": style, "SCRIPT": (console / "console.js").read_text().replace("__VERSION__", (root.parent / "VERSION").read_text().strip())}
+files = {"PAGE": (console / "index.html").read_text(), "STYLE": style, "SCRIPT": "\n".join((console / "js" / f"{part}.js").read_text() for part in SCRIPTS).replace("__VERSION__", (root.parent / "VERSION").read_text().strip())}
 
 
 def literal(text):

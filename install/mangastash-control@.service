@@ -1,0 +1,9 @@
+[Unit]
+Description=A request from the MangaStash console
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/local/bin/mangastash-control
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal

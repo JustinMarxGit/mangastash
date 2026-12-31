@@ -18,7 +18,7 @@ REPO="${MANGASTASH_REPO:-JustinMarxGit/mangastash}"
 RAW="${MANGASTASH_RAW:-https://raw.githubusercontent.com/$REPO/main}"
 DOWNLOAD="${MANGASTASH_DOWNLOAD:-}"
 
-YW=$'\e[33m' GN=$'\e[1;92m' RD=$'\e[01;31m' BL=$'\e[36m' DGN=$'\e[32m' CL=$'\e[m' BOLD=$'\e[1m'
+YW=$'\e[33m' GN=$'\e[1;92m' RD=$'\e[01;31m' BL=$'\e[36m' CL=$'\e[m' BOLD=$'\e[1m'
 CM="${GN}✓${CL}" CROSS="${RD}✗${CL}" HOLD="-"
 BACKTITLE="Proxmox VE · MangaStash LXC"
 
@@ -570,8 +570,7 @@ install_app() {
 
 **Web UI:** [http://$IP:$PORT](http://$IP:$PORT)
 
-- Connect a NAS: \`mangastash-setup\` in this console
-- Update: \`mangastash-update\`
+- NAS shares, updates and restarts are in the web UI
 - Locked out: \`mangastash-setup --reset-admin\`
 - Logs: \`journalctl -u mangastash -f\`
 
@@ -622,8 +621,7 @@ main() {
     echo -e " ${CM} ${GN}Done!${CL} MangaStash is running in container ${BL}$CTID${CL}."
     echo -e "   Open ${BL}http://$IP:$PORT${CL} and sign in as admin with the password mangastash."
     echo "   You choose your own password right after."
-    echo -e "   Using a NAS? Connect it with: ${BL}pct exec $CTID -- /usr/local/bin/mangastash-setup${CL}"
-    echo -e "   ${DGN}Update later with: pct exec $CTID -- /usr/local/bin/mangastash-update${CL}"
+    echo "   The rest, from your NAS to updates, is done there."
     rm -f "$LOG"
 }
 

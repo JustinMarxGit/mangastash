@@ -1,24 +1,30 @@
 #!/usr/bin/env bash
-# Things the web console can't do: connecting network shares, and getting back in when locked out.
+# Network shares, and getting back in when locked out. The web console uses this for its Storage page.
 #
 #   mangastash-setup                                 menu
 #   mangastash-setup --add-smb NAME //SERVER/SHARE [USER]   connect a Windows/Samba share (password on stdin)
 #   mangastash-setup --add-nfs NAME SERVER:/FOLDER          connect an NFS share
 #   mangastash-setup --list                          show the shares and whether they are connected
+#   mangastash-setup --login NAME [USER]             change a Windows/Samba share's login (password on stdin)
+#   mangastash-setup --connect NAME                  connect a share that is offline
 #   mangastash-setup --remove NAME                   disconnect a share (its files stay on the NAS)
 #   mangastash-setup --reset-admin                   put the default login back (admin / mangastash)
 #   mangastash-setup --reconnect                     connect shares that were offline (runs by itself)
 #
-# Shares appear in /mnt/mangastash/NAME. Pick that folder on the Library page of the console.
+# Shares appear in /mnt/mangastash/NAME. Pick that folder on the Storage page of the console.
+# Exit code 3 means it worked, but something still needs attention.
 set -uo pipefail
 
 TITLE="MangaStash setup"
 
 die() { echo "$*" >&2; exit 1; }
-[[ ${1:-} == -h || ${1:-} == --help ]] && { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+[[ ${1:-} == -h || ${1:-} == --help ]] && { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
 [[ $EUID -eq 0 ]] || die "Run mangastash-setup as root."
 
 unit() { echo "mnt-mangastash-$1.mount"; }
+# Clears the count of recent tries first: systemd refuses a sixth start within ten seconds,
+# which is soon reached by someone correcting a password
+start() { systemctl reset-failed "$(unit "$1")" 2>/dev/null; systemctl start "$(unit "$1")" 2>/dev/null; }
 exists() { [[ -e /etc/systemd/system/mnt-mangastash-$1.mount ]]; }
 connected() { systemctl is-active --quiet "$(unit "$1")"; }
 names() {
@@ -36,7 +42,7 @@ one_line() { [[ $1 != *[[:cntrl:]]* ]] || { echo "That contains a character that
 
 # connect NAME TYPE ADDRESS OPTIONS: writes the mount, tries it, and undoes it if it fails
 connect() {
-    local name=$1 type=$2 address=$3 options=$4 out probe
+    local name=$1 type=$2 address=$3 options=$4 out
     mkdir -p "/mnt/mangastash/$name"
     cat >"/etc/systemd/system/mnt-mangastash-$name.mount" <<UNIT
 [Unit]
@@ -55,41 +61,94 @@ TimeoutSec=30
 WantedBy=multi-user.target
 UNIT
     systemctl daemon-reload
-    if ! systemctl start "$(unit "$name")" 2>/dev/null; then
-        out="$(journalctl -u "$(unit "$name")" -n 8 -o cat --no-pager 2>/dev/null | grep -iE 'mount error|mount\.nfs|denied|refused|no route|no such' | head -n 2)"
+    if ! start "$name"; then
+        out="$(why "$name")"
         remove "$name" >/dev/null
-        echo "Couldn't connect to $address. ${out:-Check the address, and that the NAS is on.}"
+        echo "Couldn't connect to $address. $out"
         return 1
     fi
     systemctl enable --quiet "$(unit "$name")" 2>/dev/null
-    probe="/mnt/mangastash/$name/.mangastash-write-test"
+    may_write "$name"
+}
+
+# What the last try to connect ran into, in plain words
+why() {
+    local said
+    said="$(journalctl "_SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value "$(unit "$1")")" -o cat --no-pager 2>/dev/null)"
+    case "$said" in
+        *"error(13)"* | *"access denied"* | *"ermission denied"*) echo "The NAS didn't allow it. Check the login, and that this server may use the share." ;;
+        *"error(2)"* | *"error(6)"* | *"No such file"*) echo "The NAS has no shared folder with that name." ;;
+        *) echo "Check the address, and that the NAS is on." ;;
+    esac
+}
+
+may_write() {
+    local probe="/mnt/mangastash/$1/.mangastash-write-test"
     if runuser -u mangastash -- touch "$probe" 2>/dev/null; then
         runuser -u mangastash -- rm -f "$probe"
-        echo "Connected. On the Library page of the console, choose the folder /mnt/mangastash/$name (or one inside it)."
-    else
-        echo "Connected, but MangaStash isn't allowed to write there. Give the share's user write access on the NAS. For NFS, let user id $(id -u mangastash) write, or map everyone to a user who may."
+        echo "Connected. It is in /mnt/mangastash/$1."
+        return
     fi
+    if grep -q '^Type=nfs' "/etc/systemd/system/mnt-mangastash-$1.mount"; then
+        echo "Connected, but MangaStash isn't allowed to save files there. On the NAS, let user id $(id -u mangastash) write to it, or map everyone to a user who may."
+    else
+        echo "Connected, but MangaStash isn't allowed to save files there. Give the share's user write access on the NAS."
+    fi
+    return 3
 }
 
 add_smb() {
-    local name=$1 address=$2 user=$3 password=$4 login
+    local name=$1 address=$2 user=$3 password=$4
     valid_name "$name" && one_line "$address$user$password" || return 1
     ! exists "$name" || { echo "There is already a share called $name."; return 1; }
     address="${address//\\//}"
-    [[ $address =~ ^//[^/]+/[^/]+ ]] || { echo "Write the address like //192.168.1.10/manga."; return 1; }
-    login=guest
+    [[ $address =~ ^//[A-Za-z0-9][^/]*/[^/]+ ]] || { echo "Write the address like //192.168.1.10/manga."; return 1; }
+    mount_smb "$name" "${address%/}" "$user" "$password"
+}
+
+mount_smb() {
+    local name=$1 address=$2 user=$3 password=$4 login=guest
+    rm -f "/etc/mangastash/creds/${name:?}"
     if [[ -n $user ]]; then
         (umask 077 && printf 'username=%s\npassword=%s\n' "$user" "$password" >"/etc/mangastash/creds/$name")
         login="credentials=/etc/mangastash/creds/$name"
     fi
-    connect "$name" cifs "${address%/}" "$login,uid=mangastash,gid=mangastash,file_mode=0644,dir_mode=0755,iocharset=utf8"
+    connect "$name" cifs "$address" "$login,uid=mangastash,gid=mangastash,file_mode=0644,dir_mode=0755,iocharset=utf8"
+}
+
+# Tries a new login and goes back to the old one if the NAS refuses it
+change_login() {
+    local name=$1 user=$2 password=$3 file old out status
+    valid_name "$name" && one_line "$user$password" || return 1
+    exists "$name" || { echo "There is no share called $name."; return 1; }
+    file="/etc/systemd/system/mnt-mangastash-$name.mount"
+    grep -q '^Type=cifs' "$file" || { echo "An NFS share has no login."; return 1; }
+    systemctl stop "$(unit "$name")" 2>/dev/null
+    if mountpoint -q "/mnt/mangastash/$name"; then echo "$name is in use right now. Try again when no chapter is downloading."; return 1; fi
+    old="$(mktemp -d)"
+    cp -p "$file" "$old/unit"
+    [[ ! -f /etc/mangastash/creds/$name ]] || cp -p "/etc/mangastash/creds/$name" "$old/creds"
+    out="$(mount_smb "$name" "$(address_of "$name")" "$user" "$password")"
+    status=$?
+    if [[ $status == 1 ]]; then
+        cp -p "$old/unit" "$file"
+        [[ ! -f $old/creds ]] || cp -p "$old/creds" "/etc/mangastash/creds/$name"
+        mkdir -p "/mnt/mangastash/$name"
+        systemctl daemon-reload
+        systemctl enable --quiet "$(unit "$name")" 2>/dev/null
+        start "$name"
+        out+=" The old login is still in place."
+    fi
+    rm -rf "${old:?}"
+    echo "$out"
+    return "$status"
 }
 
 add_nfs() {
     local name=$1 address=$2
     valid_name "$name" && one_line "$address" || return 1
     ! exists "$name" || { echo "There is already a share called $name."; return 1; }
-    [[ $address =~ ^[^/:]+:/ ]] || { echo "Write the address like 192.168.1.10:/export/manga."; return 1; }
+    [[ $address =~ ^[A-Za-z0-9][^/:\\]*:/[^\\]*$ ]] || { echo "Write the address like 192.168.1.10:/export/manga."; return 1; }
     connect "$name" nfs "$address" "soft,timeo=100,retrans=3"
 }
 
@@ -99,7 +158,8 @@ remove() {
     exists "$name" || { echo "There is no share called $name."; return 1; }
     systemctl disable --quiet --now "$(unit "$name")" 2>/dev/null
     if mountpoint -q "/mnt/mangastash/$name"; then
-        echo "$name is in use. Stop MangaStash first: systemctl stop mangastash"
+        systemctl enable --quiet "$(unit "$name")" 2>/dev/null
+        echo "$name is in use right now. Try again when no chapter is downloading."
         return 1
     fi
     rm -f "/etc/systemd/system/mnt-mangastash-${name:?}.mount" "/etc/mangastash/creds/${name:?}"
@@ -120,6 +180,24 @@ list() {
     ((found)) || echo "No network shares yet."
 }
 
+# For the console: NAME, STATE, KIND and ADDRESS, with tabs between them
+shares() {
+    local name state kind
+    for name in $(names); do
+        state=offline kind=smb
+        connected "$name" && state=connected
+        ! grep -q '^Type=nfs' "/etc/systemd/system/mnt-mangastash-$name.mount" || kind=nfs
+        printf '%s\t%s\t%s\t%s\n' "$name" "$state" "$kind" "$(address_of "$name")"
+    done
+}
+
+connect_again() {
+    valid_name "$1" || return 1
+    exists "$1" || { echo "There is no share called $1."; return 1; }
+    start "$1" || { echo "Still can't connect. $(why "$1")"; return 1; }
+    may_write "$1"
+}
+
 reset_admin() {
     local out status
     systemctl stop mangastash.service
@@ -133,7 +211,7 @@ reset_admin() {
 reconnect() {
     local name
     for name in $(names); do
-        connected "$name" || systemctl start "$(unit "$name")" 2>/dev/null || true
+        connected "$name" || start "$name" || true
     done
 }
 
@@ -152,6 +230,17 @@ case "${1:-}" in
         [[ $# -eq 2 ]] || die "Usage: mangastash-setup --remove NAME"
         remove "$2"
         exit ;;
+    --login)
+        [[ $# -ge 2 ]] || die "Usage: mangastash-setup --login NAME [USER]"
+        password=""
+        [[ -z ${3:-} ]] || IFS= read -r password
+        change_login "$2" "${3:-}" "$password"
+        exit ;;
+    --connect)
+        [[ $# -eq 2 ]] || die "Usage: mangastash-setup --connect NAME"
+        connect_again "$2"
+        exit ;;
+    --shares) shares; exit ;;
     --list) list; exit ;;
     --reset-admin) reset_admin; exit ;;
     --reconnect) reconnect; exit 0 ;;

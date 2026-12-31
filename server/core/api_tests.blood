@@ -7,7 +7,7 @@ priv fn text(r: http.Response) -> str { std.bytes.to_str(r.body.as_bytes()) ?? "
 
 test "sign in, browse, ask for a chapter and read it" {
     let cfg = mangastash.downloads.Config { library: "/m", work: "/work", sites: mangastash.downloads.Sites { peppercarrot: "https://pc.test", blackjack: "https://bj.test" } }
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), mangastash.web.Native, std.sys.SystemProcess, mangastash.pdf.Poppler, crypto.Unaudited, Server } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), mangastash.web.Native, std.sys.SystemProcess, mangastash.pdf.Poppler, crypto.Unaudited, mangastash.control.Nobody, Server } {
         mangastash.store.init()?
         let _ = mangastash.accounts.create("reader", "correct horse battery", "admin")?
         http.ClientStubCtrl.on_get("/0_sources/episodes.json", 200, r#"[{"name":"ep01_Potion-of-Flight","total_pages":0,"translated_languages":["en"]}]"#)

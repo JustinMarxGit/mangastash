@@ -12,7 +12,7 @@ priv fn keep(r: http.Response) -> str {
 }
 
 test "a new server is set up from the console" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, crypto.Unaudited, mangastash.api.Server } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, crypto.Unaudited, mangastash.control.Nobody, mangastash.api.Server } {
         mangastash.store.init()?
         mangastash.accounts.ensure_admin()?
         std.sys.Fs.make_dir_all("/media/manga")?
@@ -50,7 +50,7 @@ test "a new server is set up from the console" {
 }
 
 test "members and phones can't use the admin api" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, crypto.Unaudited, mangastash.api.Server } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, crypto.Unaudited, mangastash.control.Nobody, mangastash.api.Server } {
         mangastash.store.init()?
         let _ = mangastash.accounts.create("owner", "correct horse battery", "admin")?
         let owner = "$GO${keep(http.call(.Post, "/api/admin/login", GO, r#"{"username":"owner","password":"correct horse battery"}"#))}"
@@ -72,5 +72,65 @@ test "members and phones can't use the admin api" {
         assert !text(http.call(.Delete, "/api/admin/users/2", owner)).contains("reader")
         assert http.call(.Post, "/api/admin/logout", owner).status == 200
         assert http.call(.Get, "/api/admin/users", owner).status == 401
+    }
+}
+
+priv fn ask(who: str, body: str) -> http.Response needs { http.App } { http.call(.Post, "/api/admin/server", who, body) }
+
+/// Repeats what it was asked, so a test can see what would reach root.
+priv layer Echo: mangastash.control.Control {
+    fn ask(action: str, values: Vec<str>) -> str fails { mangastash.control.Error } {
+        if action == "restart" { return r#"{"error":"The server is still busy."}"# }
+        "{\"asked\":\"${mangastash.control.request(action, values)?.replace("\n", ";")}\"}"
+    }
+}
+
+test "the console manages the server only through known actions" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, crypto.Unaudited, Echo, mangastash.api.Server } {
+        mangastash.store.init()?
+        std.sys.Fs.make_dir_all("/mnt/mangastash/nas/manga")?
+        let _ = mangastash.accounts.create("owner", "correct horse battery", "admin")?
+        let _ = mangastash.accounts.create("reader", "another long one", "member")?
+        let me = "$GO${keep(http.call(.Post, "/api/admin/login", GO, r#"{"username":"owner","password":"correct horse battery"}"#))}"
+        let reader = "$GO${keep(http.call(.Post, "/api/admin/login", GO, r#"{"username":"reader","password":"another long one"}"#))}"
+
+        assert ask(reader, r#"{"action":"update","values":[]}"#).status == 403
+        assert http.call(.Get, "/api/admin/server", reader).status == 403
+        assert http.call(.Get, "/api/admin/log", reader).status == 403
+        assert ask("", r#"{"action":"update","values":[]}"#).status == 403
+        assert text(ask(me, r#"{"action":"update","values":[]}"#)) == r#"{"asked":"update 0;"}"#
+        assert ask(me, r#"{"action":"restart","values":[]}"#).status == 409
+
+        // Neither unknown actions, nor missing values, nor a line break that would start a new value
+        assert ask(me, r#"{"action":"status","values":["/"]}"#).status == 400
+        assert ask(me, r#"{"action":"port","values":[]}"#).status == 400
+        assert ask(me, r#"{"action":"share-smb","values":["nas","//nas/manga","me","x\nreboot 0"]}"#).status == 503
+
+        // The share the library is on stays
+        let _ = http.call(.Post, "/api/admin/settings", me, r#"{"library":"/mnt/mangastash/nas/manga","outside":""}"#)
+        assert ask(me, r#"{"action":"share-remove","values":["nas"]}"#).status == 409
+        assert ask(me, r#"{"action":"share-remove","values":["na"]}"#).status == 200
+        assert text(http.call(.Get, "/api/admin/server", me)).contains("status 1;/mnt/mangastash/nas/manga;")
+    }
+}
+
+test "a whole series can be asked for from the console" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, crypto.Unaudited, mangastash.control.Nobody, mangastash.api.Server } {
+        mangastash.store.init()?
+        std.sys.Fs.make_dir_all("/media/manga")?
+        let _ = mangastash.accounts.create("owner", "correct horse battery", "admin")?
+        let me = "$GO${keep(http.call(.Post, "/api/admin/login", GO, r#"{"username":"owner","password":"correct horse battery"}"#))}"
+        let id = mangastash.store.ensure_series("Quiet Harbour")?
+        for n in ["1", "2", "3"] { let _ = mangastash.store.ensure_chapter(id, "c$n", "en", n, "Part $n")? }
+        // Two come from a source, one was a file that is gone
+        let _ = sql"UPDATE chapters SET source = 'x' WHERE number != '3'".exec()?
+        assert http.call(.Post, "/api/admin/series/$id/download", me).status == 409
+        mangastash.settings.set("library", "/media/manga")?
+        assert http.call(.Post, "/api/admin/series/$id/download", me).status == 200
+        assert text(http.call(.Get, "/api/admin/series", me)).contains("\"known\":3,\"here\":0,\"coming\":2")
+        assert http.call(.Get, "/api/admin/series/999", me).status == 404
+        // Without the helper the console says so instead of failing
+        let none = http.call(.Get, "/api/admin/server", me)
+        assert none.status == 503 && text(none).contains("\"missing\":true")
     }
 }

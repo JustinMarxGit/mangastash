@@ -4,6 +4,7 @@
 #   mangastash-update                    update (asks first)
 #   mangastash-update -y                 same, without asking
 #   mangastash-update --check            only say whether there is an update
+#   mangastash-update --newest           print the newest version and what is new in it
 #   mangastash-update --version 0.1.0    install a specific release
 #
 # Settings, people and the library are kept. If the new version doesn't start, the previous
@@ -19,12 +20,13 @@ GN=$'\e[32m' YW=$'\e[33m' RD=$'\e[31m' BL=$'\e[36m' CL=$'\e[0m'
 ok() { echo -e " ${GN}✓${CL} $*"; }
 info() { echo -e " ${BL}…${CL} $*"; }
 die() { echo -e " ${RD}✗${CL} $*" >&2; exit 1; }
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
-check=0 yes=0 target=""
+check=0 newest=0 yes=0 target=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --check) check=1 ;;
+        --newest) newest=1 ;;
         -y | --yes) yes=1 ;;
         --version) target="${2:?--version needs a number like 0.1.0}"; target="${target#v}"; shift ;;
         -h | --help) usage ;;
@@ -43,11 +45,16 @@ tmp="$(mktemp -d /opt/.mangastash-update.XXXXXX)"
 trap 'rm -rf "${tmp:?}"' EXIT
 
 current="$(cat /opt/mangastash/VERSION)"
-curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" || die "Couldn't read the release from GitHub. Check the network, or whether that version exists."
+curl -fsSL -m 60 -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" || die "Couldn't read the release from GitHub. Check the network, or whether that version exists."
 file="$(grep -oE 'mangastash-[0-9.]+-linux-x86_64\.tar\.gz$' "$tmp/SHA256SUMS")" || die "That release has no server in it."
 want="${file#mangastash-}"
 want="${want%-linux-x86_64.tar.gz}"
 
+if [[ $newest -eq 1 ]]; then
+    echo "$want"
+    curl -fsSL -m 20 --max-filesize 65536 "$base/NOTES.md" 2>/dev/null || true
+    exit 0
+fi
 if [[ $want == "$current" ]]; then ok "MangaStash $current is the newest version."; exit 0; fi
 if [[ $check -eq 1 ]]; then echo "Update available: $current → $want. Run: mangastash-update"; exit 10; fi
 echo "MangaStash: $current → $want"

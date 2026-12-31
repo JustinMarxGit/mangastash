@@ -24,7 +24,7 @@ pub fn main() -> u8 {
         try {
             // It holds password hashes. Made here first, only its owner can read it; SQLite keeps that
             if !std.sys.Fs.exists(database)? { std.sys.Fs.write(database, [])? }
-            provide { sql.sqlite.Open(database, .{}), crypto.awslc.Sys, crypto.awslc.Live, mangastash.web.Curl, mangastash.pdf.Poppler, mangastash.api.Server } {
+            provide { sql.sqlite.Open(database, .{}), crypto.awslc.Sys, crypto.awslc.Live, mangastash.web.Curl, mangastash.pdf.Poppler, mangastash.control.Helper(std.sys.Env.var("MANGASTASH_SOCKET") ?? mangastash.control.SOCKET), mangastash.api.Server } {
                 mangastash.store.init()?
                 if reset {
                     mangastash.accounts.reset_admin()?

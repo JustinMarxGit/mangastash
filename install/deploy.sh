@@ -8,7 +8,7 @@ APP=/opt/mangastash
 
 # Checked here too, so updates bring packages that a later version starts to need
 missing=()
-for pkg in ca-certificates curl cifs-utils nfs-common poppler-utils unzip whiptail; do
+for pkg in ca-certificates curl cifs-utils nfs-common poppler-utils smbclient unzip whiptail; do
     dpkg -s "$pkg" &>/dev/null || missing+=("$pkg")
 done
 if ((${#missing[@]})); then
@@ -27,7 +27,8 @@ install -d -m 0700 /etc/mangastash/creds
 
 install -m 0755 "$APP/install/mangastash-setup" /usr/local/bin/mangastash-setup
 install -m 0755 "$APP/install/mangastash-update" /usr/local/bin/mangastash-update
-install -m 0644 "$APP"/install/*.service "$APP"/install/*.timer /etc/systemd/system/
+install -m 0755 "$APP/install/mangastash-control" /usr/local/bin/mangastash-control
+install -m 0644 "$APP"/install/*.service "$APP"/install/*.socket "$APP"/install/*.timer /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --quiet mangastash.service mangastash-shares.timer
-systemctl start --quiet mangastash-shares.timer
+systemctl enable --quiet mangastash.service mangastash-shares.timer mangastash-control.socket
+systemctl start --quiet mangastash-shares.timer mangastash-control.socket

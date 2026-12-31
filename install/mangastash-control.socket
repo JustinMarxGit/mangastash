@@ -1,0 +1,13 @@
+[Unit]
+Description=Lets the MangaStash console manage shares, updates and restarts
+
+[Socket]
+ListenStream=/run/mangastash.sock
+SocketUser=root
+SocketGroup=mangastash
+SocketMode=0660
+Accept=yes
+MaxConnections=16
+
+[Install]
+WantedBy=sockets.target
