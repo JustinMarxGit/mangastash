@@ -937,7 +937,7 @@ function accountPage() {
       passwordForm("Change password", async () => say("Password changed."))),
     ...(me.role === "admin" ? [el("section", {}, el("h2", {}, "Setup tour"), el("p", {}, "Walks through the library folder, people, phones and a first download. Going through it again changes nothing by itself."), el("p", {}, el("a", { href: "#setup-1" }, "Take the setup tour")))] : []),
     el("section", {}, el("h2", {}, "Sign out"), el("button", { onclick: (event) => act(event.target, async () => { await api("POST", "logout"); await start(); }) }, "Sign out of this browser")),
-    el("section", {}, el("h2", {}, "About"), el("p", {}, "MangaStash 0.1.0 is free and open source, under the AGPL 3.0. ", el("a", { href: SOURCE }, "Get the source code"))),
+    el("section", {}, el("h2", {}, "About"), el("p", {}, "MangaStash 0.2.0 is free and open source, under the AGPL 3.0. ", el("a", { href: SOURCE }, "Get the source code"))),
   );
 }
 

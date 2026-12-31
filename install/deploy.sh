@@ -12,8 +12,10 @@ for pkg in ca-certificates curl cifs-utils nfs-common poppler-utils unzip whipta
     dpkg -s "$pkg" &>/dev/null || missing+=("$pkg")
 done
 if ((${#missing[@]})); then
+    echo "   Adding packages: ${missing[*]}"
+    # Errors still show; the list of every unpacked file doesn't
     apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
 fi
 
 id mangastash &>/dev/null || useradd --system --home-dir /var/lib/mangastash --shell /usr/sbin/nologin mangastash
