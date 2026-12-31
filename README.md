@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/JustinMarxGit/mangastash/main/insta
 
 ## First steps
 
-1. Open `http://YOUR-SERVER:8010` in a browser and sign in as `admin` with the password `mangastash`. You have to choose your own password before anything else opens.
+1. Open `http://YOUR-SERVER:8010` in a browser and sign in as `admin` with the password `mangastash`. You have to choose your own password before anything else opens. **A setup tour then walks you through the rest**, step by step. These are the same steps by hand:
 2. **Using a NAS?** Run `mangastash-setup` in the container's console and connect the share. It then appears under `/mnt/mangastash`. Without a NAS, use `/srv/manga`.
 3. Choose that folder on the Library page.
 4. On your phone, install [the extension](https://github.com/JustinMarxGit/mangastash/releases/latest/download/mangastash-extension.apk). In Mihon, go to Browse, then Extensions, and trust MangaStash. Enter the server address, your username and your password in its settings.
@@ -46,13 +46,18 @@ curl -fsSL https://raw.githubusercontent.com/JustinMarxGit/mangastash/main/insta
 
 ## Where chapters come from
 
-MangaStash only gets chapters from places that allow downloading. For now that is [Pepper&Carrot](https://www.peppercarrot.com) by David Revoy (CC BY 4.0), along with the CBZ files already in your library. Importing your own files, OPDS catalogues and the Internet Archive are planned.
+MangaStash only gets chapters from places that allow downloading:
+
+- [Pepper&Carrot](https://www.peppercarrot.com) by David Revoy (CC BY 4.0).
+- [Give My Regards to Black Jack](https://densho810.com/free/) by SHUHO SATO: all 13 volumes in English, which the author's own company lets anyone copy. A volume is about 400 MB, and unpacking one needs about 1 GB free on the server's own disk.
+
+**Your own manga** works too. Copy CBZ files into the library folder, one folder for each series, and press Look for new files. Volumes may have folders of their own inside it. OPDS catalogues and more formats are planned.
 
 There are no add-ons for sites that share comics without permission.
 
 ## Build it yourself
 
-**The server** needs Linux, `clang`, `lld`, `curl` and [Blood](https://github.com/anomalyco/blood) 0.0.28. Blood changes quickly, so other versions may not work.
+**The server** needs Linux, `clang`, `lld`, `curl`, `unzip`, `poppler-utils` and [Blood](https://github.com/anomalyco/blood) 0.0.28. Blood changes quickly, so other versions may not work.
 
 ```sh
 cd server
@@ -86,4 +91,4 @@ gradle assembleDebug
 
 MangaStash is free and open source under the [GNU AGPL 3.0](LICENSE) or any later version. You may use, change and share it. If you share a changed version, or let others use one over a network, you must offer them its source code under the same licence.
 
-The fonts in `server/console/fonts` are under the SIL Open Font License; their licence texts are beside them. Pepper&Carrot belongs to David Revoy and its contributors.
+The fonts in `server/console/fonts` are under the SIL Open Font License; their licence texts are beside them. Pepper&Carrot belongs to David Revoy and its contributors. Give My Regards to Black Jack belongs to SHUHO SATO.

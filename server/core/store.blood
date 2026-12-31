@@ -97,6 +97,8 @@ pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_00
 pub fn init() needs { sql.Db } fails { sql.Error } {
     sql.exec_script(SCHEMA)?
     let _ = sql"UPDATE chapters SET state = 'queued', done = 0 WHERE state = 'working'".exec()?
+    // Version 0.1.0 gave volumes no order
+    let _ = sql"UPDATE chapters SET sort = CAST(substr(chapter_key, 2) AS REAL) WHERE sort < 0 AND chapter_key GLOB 'v[0-9]*'".exec()?
 }
 
 /// How titles are compared: letters and digits only, lower case, so "Pepper&Carrot" equals "Pepper & Carrot".
@@ -125,7 +127,8 @@ pub fn ensure_chapter(series: i64, key: str, language: str, number: str, title: 
     let found = sql"SELECT id FROM chapters WHERE series_id = $series AND language = $language AND chapter_key = $key".scalar_opt<i64>()?
     if found is .Some(id) { return id }
     let at = now()
-    let sort = mangastash.chapters.sort_value(number)
+    // Volumes have no chapter number, but they do have an order
+    let sort = mangastash.chapters.sort_value(if number.is_empty() && key.starts_with("v") { key[1..key.len()] } else { number })
     sql"INSERT INTO chapters (series_id, chapter_key, language, number, sort, title, state, updated_at) VALUES ($series, $key, $language, $number, $sort, $title, 'remote', $at) RETURNING id".scalar<i64>()?
 }
 

@@ -1,0 +1,17 @@
+/// Give My Regards to Black Jack by Shuho Sato. The author's own company gives away all 13 volumes and
+/// allows anyone to copy them, as long as the title and author are named: https://densho810.com/free/
+/// Only the files from that page may be used, not scans of the printed books.
+namespace mangastash.blackjack
+
+pub const NAME: str = "blackjack"
+pub const TITLE: str = "Give My Regards to Black Jack"
+pub const AUTHOR: str = "SHUHO SATO"
+pub const WEB: str = "https://densho810.com/free/"
+pub const CREDIT: str = "Give My Regards to Black Jack, SHUHO SATO. Free to copy under the terms at https://densho810.com/free/"
+pub const ABOUT: str = "Eijiro Saito, a new doctor at a university hospital, earns next to nothing and finds out how medicine really works. All 13 volumes in English, free from the author, SHUHO SATO. Each volume is about 400 MB."
+pub const VOLUMES: u64 = 13
+
+/// The zip with a volume's PDF.
+pub fn file(base: str, source_ref: str) -> str { "$base/free/dl/enbj${mangastash.chapters.padded(source_ref)}.zip" }
+
+pub fn cover(base: str) -> str { "$base/free/img/img-free-0.png" }

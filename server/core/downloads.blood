@@ -2,16 +2,25 @@
 /// them in turn, one page at a time, so sources are never hammered.
 namespace mangastash.downloads
 
+/// Where the sources live. Only tests and the development server change them.
+pub struct Sites {
+    pub peppercarrot: str,
+    pub blackjack: str,
+}
+
 pub struct Config {
     /// The datastore folder Jellyfin reads.
     pub library: str,
-    /// Where Pepper&Carrot lives. Only tests change it.
-    pub peppercarrot: str,
+    /// A folder on the server itself for half-finished volumes. Emptied before and after each one.
+    pub work: str,
+    pub sites: Sites,
 }
 
 priv const MAX_PAGE: u64 = 40 * 1024 * 1024
 priv const MAX_COVER: u64 = 10 * 1024 * 1024
 priv const PAGE_TRIES: u64 = 3
+/// How long one connection may run before the worker checks whether it should stop.
+priv const STRETCH: u64 = 60
 
 @derive(Eq, Show)
 pub struct Failed {
@@ -20,22 +29,53 @@ pub struct Failed {
 }
 
 /// Adds chapters the sources have and the library doesn't. Existing files keep their place.
-pub fn refresh(site: str) needs { sql.Db, std.sys.Clock, mangastash.web.Web } fails { sql.Error, mangastash.web.Error } {
+pub fn refresh(sites: Sites) needs { sql.Db, std.sys.Clock, mangastash.web.Web } fails { sql.Error, mangastash.web.Error } {
+    // One source being offline doesn't keep the other away
+    let gone: Option<mangastash.web.Error> = .None
+    peppercarrot(sites.peppercarrot) catch {
+        mangastash.web.Error { why, detail } => { gone = .Some(mangastash.web.Error { why, detail }) },
+        e => fail e,
+    }
+    blackjack(sites.blackjack)?
+    if gone is .Some(e) { fail mangastash.web.Error { why: e.why.clone(), detail: e.detail.clone() } }
+}
+
+/// Adds or updates a series from a source and returns its id.
+priv fn series(title: str, author: str, about: str, cover: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = mangastash.store.ensure_series(title)?
+    let _ = sql"UPDATE series SET author = $author, description = $about, cover_url = $cover WHERE id = $id".exec()?
+    id
+}
+
+priv fn chapter(series: i64, key: str, number: str, title: str, source: str, source_ref: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = mangastash.store.ensure_chapter(series, key, "en", number, title)?
+    let _ = sql"UPDATE chapters SET source = $source, source_ref = $source_ref, title = $title WHERE id = $id".exec()?
+}
+
+/// Kept here so that showing a cover never waits for the internet.
+priv fn keep_cover(series: i64, url: str) needs { sql.Db, mangastash.web.Web } fails { sql.Error, mangastash.web.Error } {
+    if (sql"SELECT count(*) FROM covers WHERE series_id = $series".scalar<i64>()?) > 0 { return }
+    let image = mangastash.web.Web.get(url, MAX_COVER)?
+    let _ = sql"INSERT INTO covers (series_id, image) VALUES ($series, $image)".exec()?
+}
+
+priv fn peppercarrot(site: str) needs { sql.Db, std.sys.Clock, mangastash.web.Web } fails { sql.Error, mangastash.web.Error } {
     let found = mangastash.peppercarrot.chapters(site, "en")?
-    let series = mangastash.store.ensure_series(mangastash.peppercarrot.TITLE)?
-    let about = mangastash.peppercarrot.ABOUT
     let cover = mangastash.peppercarrot.cover(site)
-    let _ = sql"UPDATE series SET author = 'David Revoy', description = $about, cover_url = $cover WHERE id = $series".exec()?
-    let source = mangastash.peppercarrot.NAME
-    for f in found {
-        let id = mangastash.store.ensure_chapter(series, "c${f.number}", "en", f.number, f.title)?
-        let _ = sql"UPDATE chapters SET source = $source, source_ref = ${f.source_ref}, title = ${f.title} WHERE id = $id".exec()?
+    let id = series(mangastash.peppercarrot.TITLE, "David Revoy", mangastash.peppercarrot.ABOUT, cover)?
+    for f in found { chapter(id, "c${f.number}", f.number, f.title, mangastash.peppercarrot.NAME, f.source_ref)? }
+    keep_cover(id, cover)?
+}
+
+priv fn blackjack(site: str) needs { sql.Db, std.sys.Clock, mangastash.web.Web } fails { sql.Error, mangastash.web.Error } {
+    let cover = mangastash.blackjack.cover(site)
+    let id = series(mangastash.blackjack.TITLE, mangastash.blackjack.AUTHOR, mangastash.blackjack.ABOUT, cover)?
+    for v in 1..=mangastash.blackjack.VOLUMES {
+        // Two digits, so the files sort in reading order
+        let title = if v < 10 { "Volume 0$v" } else { "Volume $v" }
+        chapter(id, "v$v", "", title, mangastash.blackjack.NAME, "$v")?
     }
-    // Kept here so that showing a cover never waits for the internet
-    if (sql"SELECT count(*) FROM covers WHERE series_id = $series".scalar<i64>()?) == 0 {
-        let image = mangastash.web.Web.get(cover, MAX_COVER)?
-        let _ = sql"INSERT INTO covers (series_id, image) VALUES ($series, $image)".exec()?
-    }
+    keep_cover(id, cover)?
 }
 
 /// Queues a chapter unless it is already here or on its way. A failed one is tried again.
@@ -51,34 +91,58 @@ priv fn page(url: str, stop: std.sync.Atomic<bool>) -> Vec<u8> needs { mangastas
     let tries: u64 = 1
     while tries < PAGE_TRIES {
         if stop.load(.Acquire) { fail Stopping {} }
-        if (try mangastash.web.Web.get(url, MAX_PAGE)) is .Ok(data) { return data }
+        match (try mangastash.web.Web.get(url, MAX_PAGE)) {
+            .Ok(data) => return data,
+            .Err(e) => if e.why == mangastash.web.REFUSED && e.detail.contains("status=404") { fail mangastash.web.Error { why: e.why.clone(), detail: e.detail.clone() } },
+        }
         std.sys.Clock.sleep(std.time.seconds(tries.to_i64() * 2))
         tries += 1
     }
     mangastash.web.Web.get(url, MAX_PAGE)?
 }
 
+priv fn progress(id: i64, done: u64, total: u64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE chapters SET done = ${done.to_i64()}, total = ${total.to_i64()} WHERE id = $id".exec()?
+}
+
 /// Fetches, checks, packs and saves one chapter. Returns the file's path.
 priv fn fetch(cfg: Config, c: mangastash.store.Chapter, stop: std.sync.Atomic<bool>) -> str
-    needs { sql.Db, std.sys.Clock, std.sys.Fs, mangastash.web.Web } fails { Failed, Stopping, sql.Error }
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, mangastash.web.Web, mangastash.pdf.Pdf } fails { Failed, Stopping, sql.Error }
 {
     let .Some(s) = mangastash.store.series(c.series_id)? else { fail Failed { why: "The series was removed." } }
     let folder = if s.folder.is_empty() { mangastash.library.safe_name(s.title) } else { s.folder.clone() }
     let name = mangastash.library.chapter_file(s.title, c.number, c.title)
     let path = std.path.join(std.path.join(cfg.library, folder), name)
     if std.sys.Fs.exists(path) ?? false { return path }
+    if c.source == mangastash.blackjack.NAME { volume(cfg, s, c, path, stop)? } else { episode(cfg, s, c, path, stop)? }
+    let _ = sql"UPDATE series SET folder = $folder, in_library = 1, updated_at = ${mangastash.store.now()} WHERE id = ${s.id}".exec()?
+    path
+}
 
-    let urls = mangastash.peppercarrot.pages(cfg.peppercarrot, c.source_ref, c.language) catch { e => fail Failed { why: e.why } }
-    let total = urls.len().to_i64()
-    let _ = sql"UPDATE chapters SET total = $total WHERE id = ${c.id}".exec()?
+/// A few Pepper&Carrot pages move, and those are GIFs. The site's list doesn't say which.
+priv fn picture(url: str, stop: std.sync.Atomic<bool>) -> Vec<u8> needs { mangastash.web.Web, std.sys.Clock } fails { mangastash.web.Error, Stopping } {
+    page(url, stop) catch {
+        mangastash.web.Error { why, detail } => {
+            if why != mangastash.web.REFUSED || !url.ends_with(".jpg") { fail mangastash.web.Error { why, detail } }
+            page("${url[0..url.len() - 4]}.gif", stop)?
+        },
+        e => fail e,
+    }
+}
+
+/// Page by page from Pepper&Carrot.
+priv fn episode(cfg: Config, s: mangastash.store.Series, c: mangastash.store.Chapter, path: str, stop: std.sync.Atomic<bool>)
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, mangastash.web.Web } fails { Failed, Stopping, sql.Error }
+{
+    let urls = mangastash.peppercarrot.pages(cfg.sites.peppercarrot, c.source_ref, c.language) catch { e => fail Failed { why: e.why } }
+    progress(c.id, 0, urls.len())?
     let pages: Vec<Vec<u8>> = []
     for url in urls {
-        pages.push(page(url, stop) catch {
+        pages.push(picture(url, stop) catch {
             mangastash.web.Error { why, detail } => fail Failed { why, detail },
             e => fail e,
         })
-        let done = pages.len().to_i64()
-        let _ = sql"UPDATE chapters SET done = $done WHERE id = ${c.id}".exec()?
+        progress(c.id, pages.len(), urls.len())?
     }
     let info = mangastash.packer.Info {
         series: s.title.clone(),
@@ -89,20 +153,112 @@ priv fn fetch(cfg: Config, c: mangastash.store.Chapter, stop: std.sync.Atomic<bo
         web: "https://www.peppercarrot.com",
         notes: mangastash.peppercarrot.CREDIT,
     }
-    let data = mangastash.packer.pack(info, pages) catch {
-        mangastash.packer.Error.NotAnImage { page } => fail Failed { why: "Page $page is not an image." },
-        _ => fail Failed { why: "The pages could not be packed." },
+    let draft = mangastash.library.draft(path) catch { e => fail unsaved(e) }
+    errdefer std.sys.Fs.remove(draft) ?? ()
+    try {
+        let w = mangastash.cbz.start(draft, mangastash.packer.comic_info(info, pages.len()))?
+        for data in pages { mangastash.cbz.page(mut w, data)? }
+        mangastash.cbz.finish(mut w)?
+        mangastash.library.keep(draft, path)?
+    } catch {
+        std.sys.IoError { path, kind } => fail unsaved(std.sys.IoError { path, kind }),
+        e => fail unpacked(e),
     }
-    let saved = mangastash.library.save(cfg.library, folder, name, data) catch {
-        e => fail Failed { why: "Could not save to the library: $e" }
-    }
-    let _ = sql"UPDATE series SET folder = $folder, in_library = 1, updated_at = ${mangastash.store.now()} WHERE id = ${s.id}".exec()?
-    saved
 }
+
+priv fn unsaved(e: std.sys.IoError) -> Failed { Failed { why: "Could not save to the library: ${e.kind}", detail: e.path.clone() } }
+
+priv fn unpacked(e: mangastash.cbz.Error) -> Failed {
+    match e {
+        .NotAnImage { page } => Failed { why: "Page $page is not an image." },
+        .NoPages => Failed { why: "The source has no pages for it." },
+        .BadArchive => Failed { why: "The pages could not be packed." },
+    }
+}
+
+/// One zipped PDF, turned into a CBZ. While it downloads, the total is a guess of 100 parts; the file is
+/// the first 80 and taking out the pages the rest. In the end the total is the number of pages.
+priv fn volume(cfg: Config, s: mangastash.store.Series, c: mangastash.store.Chapter, path: str, stop: std.sync.Atomic<bool>)
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, mangastash.web.Web, mangastash.pdf.Pdf } fails { Failed, Stopping, sql.Error }
+{
+    let _ = std.sys.Fs.remove_tree(cfg.work) ?? ()
+    std.sys.Fs.make_dir_all(cfg.work) catch { e => fail Failed { why: "The server can't make its work folder.", detail: "$e" } }
+    defer std.sys.Fs.remove_tree(cfg.work) ?? ()
+    let packed = std.path.join(cfg.work, "volume.zip")
+    fetch_file(mangastash.blackjack.file(cfg.sites.blackjack, c.source_ref), packed, c.id, stop)?
+    let count = mangastash.pdf.Pdf.open(packed, cfg.work) catch { mangastash.pdf.Error { why, detail } => fail Failed { why, detail } }
+    std.sys.Fs.remove(packed) ?? ()
+    let info = mangastash.packer.Info {
+        series: s.title.clone(),
+        number: c.source_ref.clone(),
+        title: c.title.clone(),
+        writer: s.author.clone(),
+        language: c.language.clone(),
+        web: mangastash.blackjack.WEB,
+        notes: mangastash.blackjack.CREDIT,
+    }
+    let draft = mangastash.library.draft(path) catch { e => fail unsaved(e) }
+    errdefer std.sys.Fs.remove(draft) ?? ()
+    let w = mangastash.cbz.start(draft, mangastash.packer.comic_info(info, count)) catch {
+        std.sys.IoError { path, kind } => fail unsaved(std.sys.IoError { path, kind }),
+        e => fail unpacked(e),
+    }
+    for i in 0..count {
+        if stop.load(.Acquire) { fail Stopping {} }
+        let data = mangastash.pdf.Pdf.page(cfg.work, i + 1) catch { mangastash.pdf.Error { why, detail } => fail Failed { why, detail } }
+        mangastash.cbz.page(mut w, data) catch {
+            std.sys.IoError { path, kind } => fail unsaved(std.sys.IoError { path, kind }),
+            e => fail unpacked(e),
+        }
+        progress(c.id, 80 + 20 * (i + 1) / count, 100)?
+    }
+    try {
+        mangastash.cbz.finish(mut w)?
+        mangastash.library.keep(draft, path)?
+    } catch {
+        std.sys.IoError { path, kind } => fail unsaved(std.sys.IoError { path, kind }),
+        e => fail unpacked(e),
+    }
+    progress(c.id, count, count)?
+}
+
+/// Saves a large file to `path`. A lost connection carries on where it was.
+priv fn fetch_file(url: str, path: str, id: i64, stop: std.sync.Atomic<bool>)
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, mangastash.web.Web } fails { Failed, Stopping, sql.Error }
+{
+    progress(id, 0, 100)?
+    let size = mangastash.web.Web.size(url) catch { mangastash.web.Error { why, detail } => fail Failed { why, detail } }
+    let have: u64 = 0
+    let idle: u64 = 0
+    while have < size {
+        if stop.load(.Acquire) { fail Stopping {} }
+        let trouble: Option<mangastash.web.Error> = .None
+        scope {
+            let transfer = fork { mangastash.web.Web.resume(url, path, STRETCH)? }
+            while !transfer.is_finished() {
+                std.sys.Clock.sleep(std.time.seconds(1))
+                progress(id, 80 * std.num.min(held(path), size) / size, 100) ?? ()
+            }
+            transfer.join() catch { e => { trouble = .Some(e) } }
+        }
+        let now = held(path)
+        // Three tries in a row that bring nothing
+        idle = if now > have { 0 } else { idle + 1 }
+        if idle == PAGE_TRIES {
+            if trouble is .Some(e) { fail Failed { why: e.why.clone(), detail: e.detail.clone() } }
+            fail Failed { why: "The source stopped sending.", detail: url.clone() }
+        }
+        if idle > 0 { std.sys.Clock.sleep(std.time.seconds(idle.to_i64() * 2)) }
+        have = now
+    }
+    progress(id, 80, 100)?
+}
+
+priv fn held(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { _ => 0 } }
 
 /// Does the oldest queued download, if there is one. Returns false when the queue is empty. Setting `stop`
 /// ends it after the page it is on; the chapter then keeps its place in the queue.
-pub fn run_one(cfg: Config, stop: std.sync.Atomic<bool>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, mangastash.web.Web } fails { sql.Error } {
+pub fn run_one(cfg: Config, stop: std.sync.Atomic<bool>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mangastash.web.Web, mangastash.pdf.Pdf } fails { sql.Error } {
     let next = sql"UPDATE chapters SET state = 'working' WHERE id = (SELECT id FROM chapters WHERE state = 'queued' ORDER BY updated_at, sort LIMIT 1) RETURNING *".returning_opt<mangastash.store.Chapter>()?
     let .Some(c) = next else { return false }
     try {

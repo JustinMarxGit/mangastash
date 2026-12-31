@@ -8,7 +8,7 @@ APP=/opt/mangastash
 
 # Checked here too, so updates bring packages that a later version starts to need
 missing=()
-for pkg in ca-certificates curl cifs-utils nfs-common whiptail; do
+for pkg in ca-certificates curl cifs-utils nfs-common poppler-utils unzip whiptail; do
     dpkg -s "$pkg" &>/dev/null || missing+=("$pkg")
 done
 if ((${#missing[@]})); then

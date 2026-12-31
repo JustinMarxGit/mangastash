@@ -1,0 +1,59 @@
+/// Takes the page images out of a zipped PDF, with the system's `unzip` and Poppler tools.
+namespace mangastash.pdf
+
+pub struct Error {
+    /// Shown to users.
+    pub why: str,
+    pub detail: str,
+}
+
+pub shareable service Pdf {
+    /// Unpacks the PDF in `zip` to `dir` and returns how many pages it has.
+    fn open(zip: str, dir: str) -> u64 fails { Error }
+    /// One page's image, counted from 1.
+    fn page(dir: str, number: u64) -> Vec<u8> fails { Error }
+}
+
+priv const MINUTE: u64 = 60_000_000_000
+
+/// Runs one tool and returns what it printed.
+priv fn tool(name: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(name)
+    cmd.args = args.clone()
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 10 * MINUTE)
+    let out = std.sys.run_bytes(cmd, 1024 * 1024) catch { e => fail Error { why: "The server could not start $name. Is it installed?", detail: "${e.kind}" } }
+    if out.timed_out || out.status != (std.sys.Exit.Code { code: 0 }) { fail Error { why: "The downloaded file could not be unpacked.", detail: "$name: ${std.text.from_utf8_lossy(out.stderr)}" } }
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+priv fn trouble(e: std.sys.IoError) -> Error { Error { why: "The server could not unpack the downloaded file.", detail: "${e.path}: ${e.kind}" } }
+
+pub layer Poppler: Pdf needs { std.sys.Process, std.sys.Fs } {
+    fn open(zip: str, dir: str) -> u64 fails { Error } {
+        let _ = tool("unzip", ["-o", "-q", "-j", zip.clone(), "*.pdf", "-d", dir.clone()])?
+        for entry in std.sys.Fs.list(dir) catch { e => fail trouble(e) } {
+            if entry.name.ends_with(".pdf") && entry.name != "book.pdf" { std.sys.Fs.rename(std.path.join(dir, entry.name), std.path.join(dir, "book.pdf")) catch { e => fail trouble(e) } }
+        }
+        for line in tool("pdfinfo", [std.path.join(dir, "book.pdf")])?.lines() {
+            if line.starts_with("Pages:") { return std.num.parse_u64(line[6..line.len()].trim()) ?? 0 }
+        }
+        0
+    }
+
+    fn page(dir: str, number: u64) -> Vec<u8> fails { Error } {
+        let book = std.path.join(dir, "book.pdf")
+        let out = std.path.join(dir, "page")
+        std.sys.Fs.remove_tree(out) ?? ()
+        std.sys.Fs.make_dir_all(out) catch { e => fail trouble(e) }
+        // The page's own image, untouched
+        let _ = tool("pdfimages", ["-all", "-f", "$number", "-l", "$number", book.clone(), "$out/p"])?
+        let found = std.sys.Fs.list(out) catch { e => fail trouble(e) }
+        if found.len() == 1 && found[0].name.ends_with(".jpg") {
+            return std.sys.Fs.read(std.path.join(out, found[0].name)) catch { e => fail trouble(e) }
+        }
+        // Drawn in pieces, or with text on top: make one image of what the page looks like
+        let _ = tool("pdftoppm", ["-jpeg", "-jpegopt", "quality=92", "-scale-to-x", "-1", "-scale-to-y", "2000", "-singlefile", "-f", "$number", "-l", "$number", book, "$out/whole"])?
+        std.sys.Fs.read(std.path.join(out, "whole.jpg")) catch { e => fail trouble(e) }
+    }
+}

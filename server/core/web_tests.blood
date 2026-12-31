@@ -9,3 +9,8 @@ test "curl refuses anything but https, and a dead address is a plain failure" {
         assert dead.why == "Could not reach the source."
     }
 }
+
+test "the size of a whole file is read from the answer to a part of it" {
+    assert whole("status=206 bytes 0-99/403640188\n", "x")? == 403640188
+    assert (try whole("status=206 bytes 0-99/*", "x")).is_err() && (try whole("", "x")).is_err()
+}

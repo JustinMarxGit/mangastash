@@ -17,7 +17,11 @@ test "existing files are indexed, skipped and left alone" {
         assert scan("/m")? == 1 && scan("/m")? == 1
         let c = sql"SELECT * FROM chapters".query_one<mangastash.store.Chapter>()?
         assert c.number == "4" && c.state == "ready"
-        let path = save("/m", "20th Century Boys (1999)", "20th Century Boys 004.cbz", std.bytes.of_str("new"))?
+        let path = "/m/20th Century Boys (1999)/20th Century Boys 004.cbz"
+        let new = draft(path)?
+        std.sys.write_text(new, "new")?
+        keep(new, path)?
+        assert !std.sys.Fs.exists(new)?
         assert std.sys.Fs.read_text(path)? == "mine"
         // The share goes offline: the files look gone, but nothing may be forgotten
         std.sys.Fs.remove(path)?
@@ -27,5 +31,18 @@ test "existing files are indexed, skipped and left alone" {
         std.sys.write_text(std.path.join("/m", mangastash.settings.MARKER), "")?
         let _ = scan("/m")?
         assert sql"SELECT count(*) FROM chapters".scalar<i64>()? == 0
+    }
+}
+
+test "volumes in folders of their own are found, and keep their order" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs } {
+        mangastash.store.init()?
+        std.sys.Fs.make_dir_all("/m/Ajin/Volume 2")?
+        std.sys.write_text("/m/Ajin/Volume 2/Ajin Ch 7.cbz", "x")?
+        std.sys.write_text("/m/Ajin/Ajin - Volume 10.cbz", "x")?
+        std.sys.write_text("/m/Ajin/Ajin - Volume 02.cbz", "x")?
+        assert scan("/m")? == 3
+        assert sql"SELECT chapter_key FROM chapters ORDER BY sort DESC LIMIT 1".scalar<str>()? == "v10"
+        assert sql"SELECT count(*) FROM series".scalar<i64>()? == 1
     }
 }

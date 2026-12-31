@@ -1,14 +1,42 @@
 namespace mangastash.downloads
 
-priv fn config() -> Config { Config { library: "/m", peppercarrot: "https://pc.test" } }
+priv fn config() -> Config { Config { library: "/m", work: "/work", sites: Sites { peppercarrot: "https://pc.test", blackjack: "https://bj.test" } } }
 
-priv fn picture() -> str { "GIF89a0123456789" }
+priv fn gif() -> str { "GIF89a0123456789" }
 
 priv fn serve_episode(pages: u64) needs { http.ClientStubCtrl } {
     http.ClientStubCtrl.on_get("/0_sources/episodes.json", 200, r#"[{"name":"ep01_Potion-of-Flight","total_pages":2,"translated_languages":["en"]}]"#)
-    http.ClientStubCtrl.on_get("/0_sources/ep01_Potion-of-Flight/low-res/en_Pepper-and-Carrot_by-David-Revoy_E01.jpg", 200, picture())
+    http.ClientStubCtrl.on_get("/0_sources/ep01_Potion-of-Flight/low-res/en_Pepper-and-Carrot_by-David-Revoy_E01.jpg", 200, gif())
     for i in 0..pages {
-        http.ClientStubCtrl.on_get("/0_sources/ep01_Potion-of-Flight/hi-res/en_Pepper-and-Carrot_by-David-Revoy_E01P0$i.jpg", 200, picture())
+        http.ClientStubCtrl.on_get("/0_sources/ep01_Potion-of-Flight/hi-res/en_Pepper-and-Carrot_by-David-Revoy_E01P0$i.jpg", 200, gif())
+    }
+}
+
+/// A volume of three pages. Its zip is 10 MB, so it comes in three goes.
+priv layer Volume: mangastash.pdf.Pdf needs { std.sys.Fs } {
+    fn open(zip: str, _dir: str) -> u64 fails { mangastash.pdf.Error } {
+        let size = std.sys.Fs.stat(zip) catch { _ => fail mangastash.pdf.Error { why: "No zip.", detail: "" } }
+        if size.len != 10_000_000 { fail mangastash.pdf.Error { why: "Half a zip.", detail: "" } }
+        3
+    }
+    fn page(_dir: str, _number: u64) -> Vec<u8> fails { mangastash.pdf.Error } { std.bytes.of_str(gif()) }
+}
+
+priv layer Site: mangastash.web.Web needs { std.sys.Fs } {
+    fn get(url: str, _max: u64) -> Vec<u8> fails { mangastash.web.Error } {
+        if url.contains("img-free") { return std.bytes.of_str(gif()) }
+        fail mangastash.web.Error { why: "Offline.", detail: "" }
+    }
+    fn size(url: str) -> u64 fails { mangastash.web.Error } {
+        if url != "https://bj.test/free/dl/enbj002.zip" { fail mangastash.web.Error { why: "Offline.", detail: "" } }
+        10_000_000
+    }
+    /// The connection drops every 4 MB.
+    fn resume(_url: str, path: str, _seconds: u64) fails { mangastash.web.Error } {
+        let have = std.sys.Fs.read(path) catch { _ => [] }
+        for _ in 0..std.num.min(4_000_000, 10_000_000 - have.len()) { have.push(7) }
+        std.sys.Fs.write(path, have) catch { _ => fail mangastash.web.Error { why: "Disk.", detail: "" } }
+        fail mangastash.web.Error { why: "The download was interrupted.", detail: "" }
     }
 }
 
@@ -17,10 +45,10 @@ priv fn only() -> mangastash.store.Chapter needs { sql.Db } fails { sql.Error } 
 }
 
 test "a chapter is fetched once and lands in the library" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()), mangastash.web.Native } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), mangastash.web.Native, Volume } {
         mangastash.store.init()?
         serve_episode(3)
-        refresh(config().peppercarrot)?
+        peppercarrot(config().sites.peppercarrot)?
         assert only()?.state == "remote"
         prepare(only()?.id)?
         prepare(only()?.id)?
@@ -29,18 +57,17 @@ test "a chapter is fetched once and lands in the library" {
         assert run_one(config(), std.sync.Atomic.new(false))? && !run_one(config(), std.sync.Atomic.new(false))?
         let c = only()?
         assert c.state == "ready" && c.done == 3 && c.total == 3
-        let archive = mangastash.packer.open(std.sys.Fs.read(c.file)?)?
-        assert mangastash.packer.page_names(archive).len() == 3
-        refresh(config().peppercarrot)?
+        assert mangastash.cbz.open(c.file)?.pages.len() == 3
+        peppercarrot(config().sites.peppercarrot)?
         assert only()?.state == "ready"
     }
 }
 
 test "a missing page fails the chapter with a reason and leaves no file" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()), mangastash.web.Native } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), mangastash.web.Native, Volume } {
         mangastash.store.init()?
         serve_episode(2)
-        refresh(config().peppercarrot)?
+        peppercarrot(config().sites.peppercarrot)?
         prepare(only()?.id)?
         assert run_one(config(), std.sync.Atomic.new(false))?
         assert only()?.state == "failed" && only()?.error == "Could not reach the source."
@@ -48,5 +75,49 @@ test "a missing page fails the chapter with a reason and leaves no file" {
         assert !std.sys.Fs.exists("/m/Pepper&Carrot")?
         prepare(only()?.id)?
         assert only()?.state == "queued"
+    }
+}
+
+test "a volume is fetched, unpacked and cleaned up after" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture, Site, Volume } {
+        mangastash.store.init()?
+        // One source being offline doesn't keep the other away
+        refresh(config().sites) catch { mangastash.web.Error { why, .. } => assert why == "Offline.", e => fail e }
+        assert sql"SELECT count(*) FROM chapters".scalar<i64>()? == 13
+        let id = sql"SELECT id FROM chapters WHERE chapter_key = 'v2'".scalar<i64>()?
+        prepare(id)?
+        assert run_one(config(), std.sync.Atomic.new(true))?
+        assert !std.sys.Fs.exists("/work")? && !std.sys.Fs.exists("/m")?
+        assert run_one(config(), std.sync.Atomic.new(false))?
+        let .Some(c) = mangastash.store.chapter(id)? else { assert false; return }
+        assert c.state == "ready" && c.done == 3 && c.total == 3
+        assert c.file == "/m/Give My Regards to Black Jack/Give My Regards to Black Jack - Volume 02.cbz"
+        assert mangastash.cbz.open(c.file)?.pages.len() == 3
+        assert !std.sys.Fs.exists("/work")?
+        // Found again as the same volume after the database is lost
+        let _ = sql"DELETE FROM series".exec()?
+        let _ = mangastash.library.scan("/m")?
+        assert only()?.source.is_empty() && sql"SELECT chapter_key FROM chapters".scalar<str>()? == "v2"
+
+        let other = "v3"
+        refresh(config().sites) catch { mangastash.web.Error { why, .. } => assert why == "Offline.", e => fail e }
+        let third = sql"SELECT id FROM chapters WHERE chapter_key = $other".scalar<i64>()?
+        prepare(third)?
+        assert run_one(config(), std.sync.Atomic.new(false))?
+        assert (mangastash.store.chapter(third)?.map { move x => x.state.clone() } ?? "") == "failed"
+        assert !std.sys.Fs.exists("/work")?
+    }
+}
+
+test "a page that moves is a GIF" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), mangastash.web.Native, Volume } {
+        mangastash.store.init()?
+        serve_episode(2)
+        http.ClientStubCtrl.on_get("/0_sources/ep01_Potion-of-Flight/hi-res/en_Pepper-and-Carrot_by-David-Revoy_E01P02.jpg", 404, "no")
+        http.ClientStubCtrl.on_get("/0_sources/ep01_Potion-of-Flight/hi-res/en_Pepper-and-Carrot_by-David-Revoy_E01P02.gif", 200, gif())
+        peppercarrot(config().sites.peppercarrot)?
+        prepare(only()?.id)?
+        assert run_one(config(), std.sync.Atomic.new(false))?
+        assert only()?.state == "ready" && only()?.total == 3
     }
 }

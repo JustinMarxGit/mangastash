@@ -50,7 +50,7 @@ fi
 info "Installing system packages"
 export DEBIAN_FRONTEND=noninteractive
 quiet apt-get update
-quiet apt-get install -y --no-install-recommends ca-certificates curl cifs-utils nfs-common whiptail
+quiet apt-get install -y --no-install-recommends ca-certificates curl cifs-utils nfs-common poppler-utils unzip whiptail
 ok "System packages"
 
 info "Downloading MangaStash"

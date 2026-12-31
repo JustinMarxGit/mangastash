@@ -5,10 +5,10 @@ Package {
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "zip", source: .Blood }
         Dep { name: "crypto", source: .Blood }
     ]
     test_deps: [
+        Dep { name: "zip", source: .Blood }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

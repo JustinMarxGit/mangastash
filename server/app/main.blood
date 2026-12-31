@@ -24,14 +24,14 @@ pub fn main() -> u8 {
         try {
             // It holds password hashes. Made here first, only its owner can read it; SQLite keeps that
             if !std.sys.Fs.exists(database)? { std.sys.Fs.write(database, [])? }
-            provide { sql.sqlite.Open(database, .{}), crypto.awslc.Sys, crypto.awslc.Live, mangastash.web.Curl, mangastash.api.Server } {
+            provide { sql.sqlite.Open(database, .{}), crypto.awslc.Sys, crypto.awslc.Live, mangastash.web.Curl, mangastash.pdf.Poppler, mangastash.api.Server } {
                 mangastash.store.init()?
                 if reset {
                     mangastash.accounts.reset_admin()?
                     std.sys.Stdio.eprintln("Sign in as ${mangastash.accounts.DEFAULT_USERNAME} with the password ${mangastash.accounts.DEFAULT_PASSWORD}, then choose a new one.")
                 } else {
                     mangastash.accounts.ensure_admin()?
-                    mangastash.server.run("https://www.peppercarrot.com", port.to_u16())?
+                    mangastash.server.run(mangastash.downloads.Sites { peppercarrot: "https://www.peppercarrot.com", blackjack: "https://densho810.com" }, std.path.join(args[1], "work"), port.to_u16())?
                 }
             }
             0

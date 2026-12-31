@@ -1,0 +1,72 @@
+namespace mangastash.cbz
+
+priv fn jpeg(fill: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled(64, fill)
+    v[0] = 0xff
+    v[1] = 0xd8
+    v[2] = 0xff
+    v
+}
+
+priv fn make(path: str, pages: Vec<Vec<u8>>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let w = start(path, "<ComicInfo/>")?
+    for data in pages { page(mut w, data)? }
+    finish(mut w)?
+}
+
+/// What went wrong, or "" when nothing did.
+priv fn opened(path: str) -> str needs { std.sys.Fs } {
+    try { let _ = read(open(path)?, 0)?; "" } catch { std.sys.IoError { .. } => "io", e => "$e" }
+}
+
+test "pages come back in order and unchanged, one at a time" {
+    provide { std.sys.MemFs } {
+        let pages: Vec<Vec<u8>> = []
+        for i in 0..12u8 { pages.push(jpeg(i)) }
+        make("/a.cbz", pages)?
+        let book = open("/a.cbz")?
+        assert book.pages.len() == 12 && book.pages[0].name == "001.jpg" && book.pages[11].name == "012.jpg"
+        assert read(book, 9)? == jpeg(9)
+        // Other programs can read it too
+        let archive = zip.Archive.from_bytes(std.sys.Fs.read("/a.cbz")?)?
+        assert archive.bytes("ComicInfo.xml", zip.Options.default())? == std.bytes.of_str("<ComicInfo/>")
+        assert archive.bytes("012.jpg", zip.Options.default())? == jpeg(11)
+    }
+}
+
+test "files made by other programs open" {
+    provide { std.sys.MemFs } {
+        let made = zip.Archive.new()
+        made.put("b/02.PNG", jpeg(2), .Stored)?
+        made.put("b/01.jpg", jpeg(1), .Deflated)?
+        made.put("__MACOSX/b/._01.jpg", jpeg(3), .Stored)?
+        made.put("b/.hidden.jpg", jpeg(3), .Stored)?
+        made.put("readme.txt", jpeg(3), .Stored)?
+        std.sys.Fs.write("/b.cbz", zip.Archive.to_bytes(made))?
+        let book = open("/b.cbz")?
+        assert book.pages.len() == 2 && book.pages[0].name == "b/01.jpg"
+        assert read(book, 0)? == jpeg(1) && read(book, 1)? == jpeg(2)
+    }
+}
+
+test "damaged files and error pages are refused" {
+    provide { std.sys.MemFs } {
+        let html = std.bytes.of_str("<html><body>Too many requests</body></html>")
+        let refused = try { make("/x.cbz", [jpeg(1), html.clone()])?; "" } catch { std.sys.IoError { .. } => "io", e => "$e" }
+        assert refused.contains("NotAnImage") && refused.contains("2")
+        let empty = try { make("/x.cbz", [])?; "" } catch { std.sys.IoError { .. } => "io", e => "$e" }
+        assert empty.contains("NoPages")
+        std.sys.Fs.write("/h.cbz", html.clone())?
+        assert opened("/h.cbz").contains("BadArchive")
+        make("/c.cbz", [jpeg(1)])?
+        assert opened("/c.cbz") == ""
+        let data = std.sys.Fs.read("/c.cbz")?
+        // One byte inside the page itself
+        data[100] = data[100] ^ 1
+        std.sys.Fs.write("/c.cbz", data.clone())?
+        assert opened("/c.cbz").contains("BadArchive")
+        // Cut off halfway through a copy
+        std.sys.Fs.write("/c.cbz", data.slice(0, 90))?
+        assert opened("/c.cbz").contains("BadArchive")
+    }
+}

@@ -69,9 +69,16 @@ priv fn progress(c: mangastash.store.Chapter, move pages: Vec<str>) -> http.Resp
     http.Response.json(200, Progress { state: c.state.clone(), error: c.error.clone(), done: c.done, total: c.total, pages })
 }
 
-priv fn open_file(path: str) -> zip.Archive needs { std.sys.Fs } fails { Halt } {
-    let data = std.sys.Fs.read(path) catch { _ => fail Halt { answer: refuse(410, "The file is no longer in the library.") } }
-    mangastash.packer.open(data) catch { _ => fail Halt { answer: refuse(500, "The chapter's file is damaged.") } }
+priv fn open_file(path: str) -> mangastash.cbz.Book needs { std.sys.Fs } fails { Halt } {
+    mangastash.cbz.open(path) catch {
+        std.sys.IoError { .. } => fail Halt { answer: refuse(410, "The file is no longer in the library.") },
+        _ => fail Halt { answer: refuse(500, "The chapter's file is damaged.") },
+    }
+}
+
+priv fn image(book: mangastash.cbz.Book, page: u64) -> http.Response needs { std.sys.Fs } fails { Halt } {
+    let data = mangastash.cbz.read(book, page) catch { _ => fail Halt { answer: refuse(500, "That page is damaged.") } }
+    http.Response.bytes(200, move data).with_content_type(mangastash.packer.content_type(book.pages[page].name))
 }
 
 pub layer Server: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, crypto.Crypto } {
@@ -154,29 +161,23 @@ priv fn answer(req: http.Request) -> http.Response
     if route == PREPARE { return progress(c, []) }
     if route == STATUS {
         if c.state != "ready" { return progress(c, []) }
-        return progress(c, mangastash.packer.page_names(open_file(c.file)?))
+        return progress(c, open_file(c.file)?.pages.map { p => p.name.clone() })
     }
     let at = id_param(req, 1)?
     if c.state != "ready" { return refuse(409, "The chapter is not ready yet.") }
-    let archive = open_file(c.file)?
-    let names = mangastash.packer.page_names(archive)
-    if at < 0 || at.to_u64() >= names.len() { return refuse(404, "Not found.") }
-    let name = names[at.to_u64()]
-    let data = mangastash.packer.read_page(archive, name) catch { _ => fail Halt { answer: refuse(500, "That page is damaged.") } }
-    http.Response.bytes(200, move data).with_content_type(mangastash.packer.content_type(name))
+    let book = open_file(c.file)?
+    if at < 0 || at.to_u64() >= book.pages.len() { return refuse(404, "Not found.") }
+    image(book, at.to_u64())?
 }
 
 /// The first page of the first chapter on disk, or the source's cover, which the worker saved, when nothing is here yet.
 priv fn cover(id: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { Halt, sql.Error } {
     let first = sql"SELECT file FROM chapters WHERE series_id = $id AND state = 'ready' ORDER BY sort LIMIT 1".scalar_opt<str>()?
     if first is .Some(file) {
-        let archive = open_file(file)?
-        let names = mangastash.packer.page_names(archive)
-        if names.len() > 0 {
-            let data = mangastash.packer.read_page(archive, names[0]) catch { _ => fail Halt { answer: refuse(500, "The cover is damaged.") } }
-            return http.Response.bytes(200, move data).with_content_type(mangastash.packer.content_type(names[0]))
-        }
+        let book = open_file(file)?
+        if book.pages.len() > 0 { return image(book, 0)? }
     }
     let .Some(data) = sql"SELECT image FROM covers WHERE series_id = $id".scalar_opt<Vec<u8>>()? else { return refuse(404, "No cover.") }
-    http.Response.bytes(200, move data).with_content_type("image/jpeg")
+    let kind = mangastash.packer.content_type("x.${mangastash.packer.image_kind(data) ?? "jpg"}")
+    http.Response.bytes(200, move data).with_content_type(kind)
 }

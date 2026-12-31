@@ -30,8 +30,8 @@ priv fn scan(library: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, st
 }
 
 /// One round of the worker. Returns false when there was nothing to download.
-priv fn step(site: str, stop: std.sync.Atomic<bool>, mut scan_at: i64, mut refresh_at: i64) -> bool
-    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, mangastash.web.Web } fails { sql.Error }
+priv fn step(sites: mangastash.downloads.Sites, work: str, stop: std.sync.Atomic<bool>, mut scan_at: i64, mut refresh_at: i64) -> bool
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mangastash.web.Web, mangastash.pdf.Pdf } fails { sql.Error }
 {
     let now = mangastash.store.now()
     let library = mangastash.settings.get("library")?
@@ -45,32 +45,32 @@ priv fn step(site: str, stop: std.sync.Atomic<bool>, mut scan_at: i64, mut refre
     }
     if wanted || now >= refresh_at {
         refresh_at = now + REFRESH_SECONDS
-        mangastash.downloads.refresh(site) catch {
+        mangastash.downloads.refresh(sites) catch {
             mangastash.web.Error { why, detail } => std.sys.Stdio.eprintln("source: $why $detail"),
             e => fail e,
         }
     }
     if mangastash.settings.library_state(library) != .Ready { return false }
-    mangastash.downloads.run_one(mangastash.downloads.Config { library, peppercarrot: site.clone() }, stop)?
+    mangastash.downloads.run_one(mangastash.downloads.Config { library, work: work.clone(), sites: sites.clone() }, stop)?
 }
 
 /// Keeps the library index and the sources' chapter lists fresh, and works through the queue.
-priv fn work(site: str, stop: std.sync.Atomic<bool>)
-    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, mangastash.web.Web }
+priv fn work(sites: mangastash.downloads.Sites, folder: str, stop: std.sync.Atomic<bool>)
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mangastash.web.Web, mangastash.pdf.Pdf }
 {
     let scan_at: i64 = 0
     let refresh_at: i64 = 0
     while !stop.load(.Acquire) {
-        let busy = step(site, stop, mut scan_at, mut refresh_at) catch {
+        let busy = step(sites, folder, stop, mut scan_at, mut refresh_at) catch {
             _ => { std.sys.Stdio.eprintln("worker: database error"); false }
         }
         if !busy { std.sys.Clock.sleep(std.time.millis(500)) }
     }
 }
 
-/// Serves until Ctrl-C or a stop from systemd. `site` is where Pepper&Carrot lives; only the development server changes it.
-pub fn run(site: str, port: u16)
-    needs { http.App, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, mangastash.web.Web }
+/// Serves until Ctrl-C or a stop from systemd. `folder` is the server's own, for volumes on their way to the library.
+pub fn run(sites: mangastash.downloads.Sites, folder: str, port: u16)
+    needs { http.App, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, mangastash.web.Web, mangastash.pdf.Pdf }
     fails { std.sys.IoError, Stopped }
 {
     let listener = http.listen_on(http.ANY_ADDR, port)?
@@ -79,7 +79,7 @@ pub fn run(site: str, port: u16)
     defer signals.close() ?? ()
     let stop = std.sync.Atomic.new(false)
     scope {
-        let worker = fork { work(site, stop) }
+        let worker = fork { work(sites, folder, stop) }
         std.sys.Stdio.eprintln("MangaStash listens on port $port")
         let fault: str = try {
             http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?

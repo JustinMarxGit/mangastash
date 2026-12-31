@@ -6,14 +6,15 @@ priv struct Answer { token: str }
 priv fn text(r: http.Response) -> str { std.bytes.to_str(r.body.as_bytes()) ?? "" }
 
 test "sign in, browse, ask for a chapter and read it" {
-    let cfg = mangastash.downloads.Config { library: "/m", peppercarrot: "https://pc.test" }
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()), mangastash.web.Native, crypto.Unaudited, Server } {
+    let cfg = mangastash.downloads.Config { library: "/m", work: "/work", sites: mangastash.downloads.Sites { peppercarrot: "https://pc.test", blackjack: "https://bj.test" } }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), mangastash.web.Native, std.sys.SystemProcess, mangastash.pdf.Poppler, crypto.Unaudited, Server } {
         mangastash.store.init()?
         let _ = mangastash.accounts.create("reader", "correct horse battery", "admin")?
         http.ClientStubCtrl.on_get("/0_sources/episodes.json", 200, r#"[{"name":"ep01_Potion-of-Flight","total_pages":0,"translated_languages":["en"]}]"#)
         http.ClientStubCtrl.on_get("/0_sources/ep01_Potion-of-Flight/hi-res/en_Pepper-and-Carrot_by-David-Revoy_E01P00.jpg", 200, "GIF89a0123456789")
         http.ClientStubCtrl.on_get("/0_sources/ep01_Potion-of-Flight/low-res/en_Pepper-and-Carrot_by-David-Revoy_E01.jpg", 200, "saved cover")
-        mangastash.downloads.refresh(cfg.peppercarrot)?
+        http.ClientStubCtrl.on_get("/free/img/img-free-0.png", 200, "GIF89a saved cover")
+        mangastash.downloads.refresh(cfg.sites)?
 
         assert http.call(.Get, "/api/ext/library").status == 401
         assert http.call(.Get, "/api/ext/library", "Authorization: Bearer nope\r\n").status == 401

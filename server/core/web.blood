@@ -4,7 +4,10 @@
 /// server fetches with the system's `curl`. It checks certificates and refuses anything but HTTPS.
 namespace mangastash.web
 
-pub const AGENT: str = "MangaStash/0.1"
+pub const AGENT: str = "MangaStash/0.2"
+
+pub const REFUSED: str = "The source refused the request."
+pub const DISK_FULL: str = "The server's own disk is full. A volume needs about 1 GB free while it is unpacked."
 
 @derive(Eq, Show)
 pub struct Error {
@@ -17,22 +20,59 @@ pub struct Error {
 pub shareable service Web {
     /// The body at `url`, at most `max` bytes. Anything but a plain 200 fails; redirects are not followed.
     fn get(url: str, max: u64) -> Vec<u8> fails { Error }
+    /// How large a file is, from a source that can send parts of it.
+    fn size(url: str) -> u64 fails { Error }
+    /// Adds what is missing to the file at `path`, for at most `seconds`. Running out of time is no
+    /// failure: the next call carries on where this one stopped.
+    fn resume(url: str, path: str, seconds: u64) fails { Error }
+}
+
+/// The whole file's size in "bytes 0-99/403640188".
+priv fn whole(range: str, url: str) -> u64 fails { Error } {
+    let slash = range.find("/") catch { _ => fail Error { why: "The source can't send this file in parts.", detail: url.clone() } }
+    std.num.parse_u64(range[slash + 1..range.len()].trim()) catch { _ => fail Error { why: "The source can't send this file in parts.", detail: url.clone() } }
+}
+
+/// The body, and what curl was asked to say about the answer.
+priv fn curl(url: str, max: u64, extra: Vec<str>, say: str) -> (Vec<u8>, str) needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("curl")
+    // -q must come first: it ignores any curlrc. --globoff keeps [] and {} in addresses literal
+    cmd.args = ["-q", "--silent", "--show-error", "--globoff", "--proto", "=https", "--tlsv1.2",
+        "--connect-timeout", "15", "--max-time", "120", "--max-filesize", "$max",
+        "--user-agent", AGENT, "--write-out", "%{stderr}$say", "--url", url.clone()]
+    for word in extra { cmd.args.push(word.clone()) }
+    cmd.stderr = .Capture
+    let out = std.sys.run_bytes(cmd, max) catch { e => fail Error { why: "The server could not start curl.", detail: "${e.kind}" } }
+    let said = std.text.from_utf8_lossy(out.stderr)
+    if out.truncated { fail Error { why: "The source sent too much data.", detail: url.clone() } }
+    if out.status != (std.sys.Exit.Code { code: 0 }) { fail Error { why: "Could not reach the source.", detail: "$url ($said)" } }
+    (out.stdout.clone(), said)
 }
 
 pub layer Curl: Web needs { std.sys.Process } {
     fn get(url: str, max: u64) -> Vec<u8> fails { Error } {
+        let (body, said) = curl(url, max, [], "status=%{http_code}")?
+        if !said.ends_with("status=200") { fail Error { why: REFUSED, detail: "$url ($said)" } }
+        body
+    }
+
+    fn size(url: str) -> u64 fails { Error } {
+        let (_, said) = curl(url, 4096, ["--range", "0-0"], "status=%{http_code} %header{content-range}")?
+        if !said.contains("status=206") { fail Error { why: REFUSED, detail: "$url ($said)" } }
+        whole(said, url)?
+    }
+
+    fn resume(url: str, path: str, seconds: u64) fails { Error } {
         let cmd = std.sys.command("curl")
-        // -q must come first: it ignores any curlrc. --globoff keeps [] and {} in addresses literal
-        cmd.args = ["-q", "--silent", "--show-error", "--globoff", "--proto", "=https", "--tlsv1.2",
-            "--connect-timeout", "15", "--max-time", "120", "--max-filesize", "$max",
-            "--user-agent", AGENT, "--write-out", "%{stderr}status=%{http_code}", "--url", url.clone()]
+        // Straight to disk over one connection: opening a new one for every part is many times slower
+        cmd.args = ["-q", "--silent", "--show-error", "--globoff", "--proto", "=https", "--tlsv1.2", "--fail",
+            "--connect-timeout", "15", "--max-time", "$seconds", "--continue-at", "-", "--output", path.clone(),
+            "--user-agent", AGENT, "--url", url.clone()]
         cmd.stderr = .Capture
-        let out = std.sys.run_bytes(cmd, max) catch { e => fail Error { why: "The server could not start curl.", detail: "${e.kind}" } }
-        let said = std.text.from_utf8_lossy(out.stderr)
-        if out.truncated { fail Error { why: "The source sent too much data.", detail: url.clone() } }
-        if out.status != (std.sys.Exit.Code { code: 0 }) { fail Error { why: "Could not reach the source.", detail: "$url ($said)" } }
-        if !said.ends_with("status=200") { fail Error { why: "The source refused the request.", detail: "$url ($said)" } }
-        out.stdout.clone()
+        let out = std.sys.run_bytes(cmd, 1024) catch { e => fail Error { why: "The server could not start curl.", detail: "${e.kind}" } }
+        // 28 is curl's code for being out of time
+        if out.status == (std.sys.Exit.Code { code: 0 }) || out.status == (std.sys.Exit.Code { code: 28 }) { return }
+        fail Error { why: if out.status == (std.sys.Exit.Code { code: 23 }) { DISK_FULL } else { "The download was interrupted." }, detail: "$url (${std.text.from_utf8_lossy(out.stderr)})" }
     }
 }
 
@@ -44,7 +84,11 @@ pub layer Native: Web needs { http.Client } {
             http.ClientError.Request { kind, .. } => fail Error { why: "Could not reach the source.", detail: "$url ($kind)" },
             http.ClientError.Response { kind, .. } => fail Error { why: "The source sent a bad answer.", detail: "$url ($kind)" },
         }
-        if answer.status != 200 { fail Error { why: "The source refused the request.", detail: "$url (status=${answer.status})" } }
+        if answer.status != 200 { fail Error { why: REFUSED, detail: "$url (status=${answer.status})" } }
         answer.body.clone()
     }
+
+    fn size(url: str) -> u64 fails { Error } { fail Error { why: "This server can't fetch large files.", detail: url.clone() } }
+
+    fn resume(url: str, _path: str, _seconds: u64) fails { Error } { fail Error { why: "This server can't fetch large files.", detail: url.clone() } }
 }

@@ -1,0 +1,185 @@
+/// CBZ files on disk, read and written one page at a time. A volume can be hundreds of megabytes, so
+/// it is never held in memory as a whole.
+namespace mangastash.cbz
+
+@derive(Eq, Show)
+pub enum Error {
+    NoPages,
+    NotAnImage { page: u64 },
+    BadArchive,
+}
+
+pub struct Entry {
+    pub name: str,
+    priv deflated: bool,
+    priv crc: u32,
+    priv packed: u64,
+    priv size: u64,
+    /// Where the entry's own header starts in the file.
+    priv at: u64,
+}
+
+pub struct Book {
+    pub path: str,
+    /// In reading order.
+    pub pages: Vec<Entry>,
+}
+
+priv const MAX_PAGE: u64 = 64 * 1024 * 1024
+priv const MAX_INDEX: u64 = 16 * 1024 * 1024
+priv const NO_64: u64 = 0xffff_ffff
+
+priv fn u16_at(d: [u8], at: u64) -> u64 { d[at].to_u64() + d[at + 1].to_u64() * 256 }
+
+priv fn u32_at(d: [u8], at: u64) -> u64 { u16_at(d, at) + u16_at(d, at + 2) * 65536 }
+
+priv fn is_page(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.starts_with("__macosx") || lower.starts_with(".") || lower.contains("/.") { return false }
+    for ending in [".jpg", ".jpeg", ".png", ".gif", ".webp"] {
+        if lower.ends_with(ending) { return true }
+    }
+    false
+}
+
+priv fn read_part(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, at, len)?
+}
+
+/// Reads the list of pages, which is at the end of the file.
+pub fn open(path: str) -> Book needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    if size < 22 { fail Error.BadArchive }
+    // The end record is 22 bytes, with a comment of at most 65535 behind it
+    let tail_len = std.num.min(size, 22 + 65535)
+    let tail = read_part(path, size - tail_len, tail_len)?
+    let end = tail.len() - 22
+    while !(tail[end] == 'P' && tail[end + 1] == 'K' && tail[end + 2] == 5 && tail[end + 3] == 6) {
+        if end == 0 { fail Error.BadArchive }
+        end -= 1
+    }
+    let count = u16_at(tail, end + 10)
+    let index_len = u32_at(tail, end + 12)
+    let index_at = u32_at(tail, end + 16)
+    if index_len > MAX_INDEX || index_at + index_len > size { fail Error.BadArchive }
+    let index = read_part(path, index_at, index_len)?
+    let pages: Vec<Entry> = []
+    let at: u64 = 0
+    for _ in 0..count {
+        if at + 46 > index.len() || u32_at(index, at) != 0x0201_4b50 { fail Error.BadArchive }
+        let name_len = u16_at(index, at + 28)
+        let next = at + 46 + name_len + u16_at(index, at + 30) + u16_at(index, at + 32)
+        if next > index.len() { fail Error.BadArchive }
+        let name = std.text.from_utf8_lossy(index[at + 46..at + 46 + name_len].to_vec())
+        if is_page(name) {
+            let method = u16_at(index, at + 10)
+            let packed = u32_at(index, at + 20)
+            let start = u32_at(index, at + 42)
+            let locked = u16_at(index, at + 8) % 2 == 1
+            if locked || (method != 0 && method != 8) || packed == NO_64 || start == NO_64 { fail Error.BadArchive }
+            pages.push(Entry { name, deflated: method == 8, crc: u32_at(index, at + 16).to_u32(), packed, size: u32_at(index, at + 24), at: start })
+        }
+        at = next
+    }
+    pages.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    Book { path: path.clone(), pages }
+}
+
+/// One page's image, checked against the checksum it was saved with.
+pub fn read(book: Book, page: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let e = book.pages[page]
+    if e.packed > MAX_PAGE || e.size > MAX_PAGE { fail Error.BadArchive }
+    let head = read_part(book.path, e.at, 30)?
+    if u32_at(head, 0) != 0x0403_4b50 { fail Error.BadArchive }
+    let raw = read_part(book.path, e.at + 30 + u16_at(head, 26) + u16_at(head, 28), e.packed)?
+    let data = if e.deflated { std.compress.deflate.inflate_raw(raw, e.size) catch { _ => fail Error.BadArchive } } else { raw }
+    if std.hash.crc32(data) != e.crc { fail Error.BadArchive }
+    data
+}
+
+/// A CBZ being written. Start it, add its pages in order, then finish it.
+pub struct Writer {
+    pub path: str,
+    pub pages: u64,
+    priv index: std.bytes.Bytes,
+    priv at: u64,
+}
+
+/// Starts the file with its ComicInfo.xml.
+pub fn start(path: str, info: str) -> Writer needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    // Not `Fs.write`, which makes files only their owner can read: Jellyfin runs as another user
+    std.sys.Fs.close(std.sys.Fs.open(path, .Truncate)?)?
+    let w = Writer { path: path.clone(), pages: 0, index: std.bytes.Bytes.new(), at: 0 }
+    add(mut w, "ComicInfo.xml", std.bytes.of_str(info))?
+    w
+}
+
+/// Adds the next page. Refuses anything that isn't an image, so an error page from a site never ends up
+/// in the library.
+pub fn page(mut w: Writer, data: [u8]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(kind) = mangastash.packer.image_kind(data) else { fail Error.NotAnImage { page: w.pages + 1 } }
+    add(mut w, "${mangastash.chapters.padded("${w.pages + 1}")}.$kind", data)?
+    w.pages += 1
+}
+
+/// Writes the list of pages, without which nothing opens the file.
+pub fn finish(mut w: Writer) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if w.pages == 0 { fail Error.NoPages }
+    let index_len = w.index.len()
+    let entries = (w.pages + 1).to_u16()
+    w.index.push_u32_le(0x0605_4b50)
+    w.index.push_u32_le(0)
+    w.index.push_u16_le(entries)
+    w.index.push_u16_le(entries)
+    w.index.push_u32_le(index_len.to_u32())
+    w.index.push_u32_le(w.at.to_u32())
+    w.index.push_u16_le(0)
+    append(w.path, w.index, [])?
+}
+
+priv fn append(path: str, first: [u8], second: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, first)?
+        std.sys.Fs.write_all(fd, second)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+/// Images don't shrink any further, so everything is stored as it is.
+priv fn add(mut w: Writer, name: str, data: [u8]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    // Without the 64-bit extension a file ends at 4 GB
+    if w.at + data.len() + 1024 >= NO_64 { fail Error.BadArchive }
+    let same = std.bytes.Bytes.new()
+    same.push_u16_le(20)
+    same.push_u16_le(0x0800)
+    same.push_u16_le(0)
+    // 1 January 1980, the first day zip knows
+    same.push_u16_le(0)
+    same.push_u16_le(0x21)
+    same.push_u32_le(std.hash.crc32(data))
+    same.push_u32_le(data.len().to_u32())
+    same.push_u32_le(data.len().to_u32())
+    same.push_u16_le(name.len().to_u16())
+    same.push_u16_le(0)
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(0x0403_4b50)
+    head.push_bytes(same)
+    head.push_str(name)
+    append(w.path, head, data)?
+    w.index.push_u32_le(0x0201_4b50)
+    w.index.push_u16_le(20)
+    w.index.push_bytes(same)
+    // No comment, disk 0, no attributes
+    w.index.push_u16_le(0)
+    w.index.push_u16_le(0)
+    w.index.push_u16_le(0)
+    w.index.push_u32_le(0)
+    w.index.push_u32_le(w.at.to_u32())
+    w.index.push_str(name)
+    w.at += head.len() + data.len()
+}

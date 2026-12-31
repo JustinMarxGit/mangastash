@@ -1,31 +1,7 @@
 namespace mangastash.packer
 
-priv fn jpeg(fill: u8) -> Vec<u8> {
-    let v: Vec<u8> = Vec.filled(64, fill)
-    v[0] = 0xff
-    v[1] = 0xd8
-    v[2] = 0xff
-    v
-}
-
-priv fn info() -> Info {
-    Info { series: "Pepper & Carrot", number: "1", title: "<Flight>", writer: "David Revoy", language: "en", web: "", notes: "" }
-}
-
-test "pages come back in order and unchanged" {
-    let pages: Vec<Vec<u8>> = []
-    for i in 0..12u8 { pages.push(jpeg(i)) }
-    let archive = open(pack(info(), pages)?)?
-    let names = page_names(archive)
-    assert names.len() == 12 && names[0] == "001.jpg" && names[11] == "012.jpg"
-    assert read_page(archive, names[9])? == pages[9]
-    let xml = std.text.from_utf8(read_page(archive, "ComicInfo.xml")?)?
+test "metadata is safe XML" {
+    let xml = comic_info(Info { series: "Pepper & Carrot", number: "1", title: "<Flight>", writer: "David Revoy", language: "en", web: "", notes: "" }, 3)
     assert xml.contains("<Series>Pepper &amp; Carrot</Series>") && xml.contains("<Title>&lt;Flight&gt;</Title>")
-}
-
-test "an error page is never packed" {
-    let html = std.bytes.of_str("<html><body>Too many requests</body></html>")
-    assert (try pack(info(), [jpeg(1), html.clone()])) is .Err(.NotAnImage { page: 2 })
-    assert (try pack(info(), [])) is .Err(.NoPages)
-    assert (try open(html)).is_err()
+    assert !xml.contains("<Web>")
 }
