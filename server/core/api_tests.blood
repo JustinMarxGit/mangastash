@@ -1,0 +1,45 @@
+namespace mangastash.api
+
+@derive(std.Json)
+priv struct Answer { token: str }
+
+priv fn text(r: http.Response) -> str { std.bytes.to_str(r.body.as_bytes()) ?? "" }
+
+test "sign in, browse, ask for a chapter and read it" {
+    let cfg = mangastash.downloads.Config { library: "/m", peppercarrot: "https://pc.test" }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()), mangastash.web.Native, crypto.Unaudited, Server } {
+        mangastash.store.init()?
+        let _ = mangastash.accounts.create("reader", "correct horse battery", "admin")?
+        http.ClientStubCtrl.on_get("/0_sources/episodes.json", 200, r#"[{"name":"ep01_Potion-of-Flight","total_pages":0,"translated_languages":["en"]}]"#)
+        http.ClientStubCtrl.on_get("/0_sources/ep01_Potion-of-Flight/hi-res/en_Pepper-and-Carrot_by-David-Revoy_E01P00.jpg", 200, "GIF89a0123456789")
+        http.ClientStubCtrl.on_get("/0_sources/ep01_Potion-of-Flight/low-res/en_Pepper-and-Carrot_by-David-Revoy_E01.jpg", 200, "saved cover")
+        mangastash.downloads.refresh(cfg.peppercarrot)?
+
+        assert http.call(.Get, "/api/ext/library").status == 401
+        assert http.call(.Get, "/api/ext/library", "Authorization: Bearer nope\r\n").status == 401
+        assert http.call(.Post, "/api/ext/login", "", r#"{"username":"reader","password":"wrong","device":"x"}"#).status == 401
+        let login = http.call(.Post, "/api/ext/login", "", r#"{"username":"reader","password":"correct horse battery","device":"Phone"}"#)
+        assert login.status == 200
+        let auth = "Authorization: Bearer ${std.json.decode<Answer>(text(login))?.token}\r\n"
+
+        assert text(http.call(.Get, "/api/ext/search?q=carrot&page=1", auth)).contains("Pepper&Carrot")
+        assert !text(http.call(.Get, "/api/ext/search?q=carrot&library=1", auth)).contains("Pepper&Carrot")
+        assert !text(http.call(.Get, "/api/ext/search?q=%25", auth)).contains("Pepper&Carrot")
+        assert text(http.call(.Get, "/api/ext/series/1", auth)).contains("Potion of Flight")
+        assert http.call(.Get, "/api/ext/series/999", auth).status == 404
+        assert text(http.call(.Get, "/api/ext/series/1/cover", auth)) == "saved cover"
+        assert http.call(.Get, "/api/ext/series/1/cover").status == 401
+        assert http.call(.Get, "/api/ext/chapters/1/pages/0", auth).status == 409
+
+        assert http.call(.Post, "/api/ext/chapters/1/prepare", auth).status == 409
+        std.sys.Fs.make_dir_all("/m")?
+        try { mangastash.settings.set_folders("/m", "")? } catch { mangastash.settings.Refused { why } => { assert why == "" }, e => fail e }
+        assert text(http.call(.Post, "/api/ext/chapters/1/prepare", auth)).contains("queued")
+        assert mangastash.downloads.run_one(cfg, std.sync.Atomic.new(false))?
+        assert text(http.call(.Get, "/api/ext/chapters/1/status", auth)).contains("\"001.gif\"")
+        let page = http.call(.Get, "/api/ext/chapters/1/pages/0", auth)
+        assert page.status == 200 && text(page) == "GIF89a0123456789"
+        assert http.call(.Get, "/api/ext/chapters/1/pages/5", auth).status == 404
+        assert text(http.call(.Get, "/api/ext/search?q=carrot&library=1", auth)).contains("Pepper&Carrot")
+    }
+}

@@ -1,0 +1,96 @@
+/// Runs the web server and the download worker together.
+namespace mangastash.server
+
+/// Why the web server ended when nobody asked it to.
+pub struct Stopped {
+    pub why: str,
+}
+
+priv const REFRESH_SECONDS: i64 = 6 * 3600
+/// How soon to look again for a library whose network share is offline.
+priv const OFFLINE_SECONDS: i64 = 60
+
+/// Indexes the library. Returns false when it isn't there, so the caller tries again soon.
+priv fn scan(library: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    match mangastash.settings.library_state(library) {
+        .Unset => true,
+        .Missing => {
+            std.sys.Stdio.eprintln("library: $library is offline or no longer a MangaStash library")
+            false
+        },
+        .Ready => {
+            let count = mangastash.library.scan(library) catch {
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("library: could not read $path: $kind"); return false },
+                e => fail e,
+            }
+            std.sys.Stdio.eprintln("library: $count chapters in $library")
+            true
+        },
+    }
+}
+
+/// One round of the worker. Returns false when there was nothing to download.
+priv fn step(site: str, stop: std.sync.Atomic<bool>, mut scan_at: i64, mut refresh_at: i64) -> bool
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, mangastash.web.Web } fails { sql.Error }
+{
+    let now = mangastash.store.now()
+    let library = mangastash.settings.get("library")?
+    let wanted = mangastash.settings.get("scan_wanted")? == "1"
+    if wanted || now >= scan_at {
+        // The console shows that it is looking until this is empty again
+        mangastash.settings.set("scan_wanted", "running")?
+        scan_at = now + (if scan(library)? { REFRESH_SECONDS } else { OFFLINE_SECONDS })
+        // Asked again meanwhile: "1" stays, and the next round looks once more
+        let _ = sql"UPDATE settings SET value = '' WHERE key = 'scan_wanted' AND value = 'running'".exec()?
+    }
+    if wanted || now >= refresh_at {
+        refresh_at = now + REFRESH_SECONDS
+        mangastash.downloads.refresh(site) catch {
+            mangastash.web.Error { why, detail } => std.sys.Stdio.eprintln("source: $why $detail"),
+            e => fail e,
+        }
+    }
+    if mangastash.settings.library_state(library) != .Ready { return false }
+    mangastash.downloads.run_one(mangastash.downloads.Config { library, peppercarrot: site.clone() }, stop)?
+}
+
+/// Keeps the library index and the sources' chapter lists fresh, and works through the queue.
+priv fn work(site: str, stop: std.sync.Atomic<bool>)
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, mangastash.web.Web }
+{
+    let scan_at: i64 = 0
+    let refresh_at: i64 = 0
+    while !stop.load(.Acquire) {
+        let busy = step(site, stop, mut scan_at, mut refresh_at) catch {
+            _ => { std.sys.Stdio.eprintln("worker: database error"); false }
+        }
+        if !busy { std.sys.Clock.sleep(std.time.millis(500)) }
+    }
+}
+
+/// Serves until Ctrl-C or a stop from systemd. `site` is where Pepper&Carrot lives; only the development server changes it.
+pub fn run(site: str, port: u16)
+    needs { http.App, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, mangastash.web.Web }
+    fails { std.sys.IoError, Stopped }
+{
+    let listener = http.listen_on(http.ANY_ADDR, port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let worker = fork { work(site, stop) }
+        std.sys.Stdio.eprintln("MangaStash listens on port $port")
+        let fault: str = try {
+            http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+            ""
+        } catch {
+            std.sys.IoError { kind, .. } => "$kind",
+            _ => "two routes conflict",
+        }
+        // The worker finishes the page it is on, then stops. That chapter starts again next time.
+        stop.store(true, .Release)
+        worker.join_ok()
+        if !fault.is_empty() { fail Stopped { why: fault } }
+    }
+}

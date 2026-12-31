@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:name="tachiyomi.extension" />
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="Tachiyomi: MangaStash">
+        <meta-data android:name="tachiyomix.name" android:value="MangaStash" />
+        <meta-data android:name="tachiyomix.extensionLib" android:value="${libVersion}" />
+        <meta-data android:name="tachiyomix.contentWarning" android:value="0" />
+        <meta-data android:name="tachiyomi.extension.class" android:value=".MangaStash" />
+    </application>
+</manifest>

@@ -1,0 +1,11 @@
+namespace mangastash.web
+
+test "curl refuses anything but https, and a dead address is a plain failure" {
+    provide { std.sys.SystemProcess, Curl } {
+        let .Err(plain) = try Web.get("http://127.0.0.1:1/x", 100) else { assert false; return }
+        assert plain.why == "Could not reach the source."
+        assert plain.detail.contains("rotocol")
+        let .Err(dead) = try Web.get("https://127.0.0.1:1/x", 100) else { assert false; return }
+        assert dead.why == "Could not reach the source."
+    }
+}

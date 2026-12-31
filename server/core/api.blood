@@ -1,0 +1,182 @@
+/// What the Mihon extension talks to. Every address except the login needs a device token.
+///
+/// The server answers requests one at a time, so nothing here waits: a phone asks for a chapter with
+/// `prepare` and then asks for its `status` every second or so until it is ready.
+namespace mangastash.api
+
+priv const LOGIN: u32 = 1
+priv const LIBRARY: u32 = 2
+priv const SEARCH: u32 = 3
+priv const SERIES: u32 = 4
+priv const COVER: u32 = 5
+priv const PREPARE: u32 = 6
+priv const STATUS: u32 = 7
+priv const PAGE: u32 = 8
+priv const HEALTH: u32 = 9
+
+priv const PER_PAGE: i64 = 30
+
+@derive(std.Json)
+priv struct LoginBody { username: str, password: str, device: str }
+
+@derive(std.Json)
+priv struct Token { token: str }
+
+@derive(std.Json)
+priv struct Message { error: str }
+
+@derive(std.Json, sql.Row)
+priv struct Card { id: i64, title: str, author: str, description: str }
+
+@derive(std.Json)
+priv struct Cards { series: Vec<Card>, more: bool }
+
+@derive(std.Json, sql.Row)
+priv struct Item { id: i64, number: str, title: str, language: str, ready: bool, sort: f64 }
+
+@derive(std.Json)
+priv struct Details { series: Card, chapters: Vec<Item> }
+
+@derive(std.Json)
+priv struct Progress { state: str, error: str, done: i64, total: i64, pages: Vec<str> }
+
+priv struct Halt { answer: http.Response }
+
+priv fn refuse(status: u16, why: str) -> http.Response { http.Response.json(status, Message { error: why.clone() }) }
+
+priv fn query_value(req: http.Request, name: str) -> str {
+    let query = std.bytes.to_str(req.query()) ?? ""
+    let pairs = http.parse_query_pairs(query) catch { _ => [] }
+    for (key, value) in pairs { if key == name { return value.clone() } }
+    ""
+}
+
+priv fn id_param(req: http.Request, at: u64) -> i64 fails { Halt } {
+    std.num.parse_i64(req.param(at) ?? "") catch { _ => fail Halt { answer: refuse(404, "Not found.") } }
+}
+
+/// Text to match inside titles, with LIKE's own symbols made ordinary.
+priv fn like(q: str) -> str { "%${q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%" }
+
+priv fn cards(rows: Vec<Card>) -> http.Response {
+    let more = rows.len() > PER_PAGE.to_u64()
+    let kept: Vec<Card> = []
+    for i in 0..std.num.min(rows.len(), PER_PAGE.to_u64()) { kept.push(rows[i].clone()) }
+    http.Response.json(200, Cards { series: kept, more })
+}
+
+priv fn progress(c: mangastash.store.Chapter, move pages: Vec<str>) -> http.Response {
+    http.Response.json(200, Progress { state: c.state.clone(), error: c.error.clone(), done: c.done, total: c.total, pages })
+}
+
+priv fn open_file(path: str) -> zip.Archive needs { std.sys.Fs } fails { Halt } {
+    let data = std.sys.Fs.read(path) catch { _ => fail Halt { answer: refuse(410, "The file is no longer in the library.") } }
+    mangastash.packer.open(data) catch { _ => fail Halt { answer: refuse(500, "The chapter's file is damaged.") } }
+}
+
+pub layer Server: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, crypto.Crypto } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/health", HEALTH)?
+        b.add(.Post, "/api/ext/login", LOGIN)?
+        b.add(.Get, "/api/ext/library", LIBRARY)?
+        b.add(.Get, "/api/ext/search", SEARCH)?
+        b.add(.Get, "/api/ext/series/{id}", SERIES)?
+        b.add(.Get, "/api/ext/series/{id}/cover", COVER)?
+        b.add(.Post, "/api/ext/chapters/{id}/prepare", PREPARE)?
+        b.add(.Get, "/api/ext/chapters/{id}/status", STATUS)?
+        b.add(.Get, "/api/ext/chapters/{id}/pages/{page}", PAGE)?
+        mangastash.console.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        try {
+            answer(req)?
+        } catch {
+            Halt { answer } => answer,
+            mangastash.console.Halt { status, why } => refuse(status, why),
+            mangastash.accounts.Error { reason } => {
+                let status: u16 = match reason { .WrongLogin => 401, .TooManyTries => 429, .ChangeFirst => 403, .Internal => 500, _ => 400 }
+                refuse(status, mangastash.accounts.Error { reason }.message())
+            },
+            _ => {
+                std.sys.Stdio.eprintln("request: database error")
+                refuse(500, "The server's database is not available.")
+            },
+        }
+    }
+}
+
+priv fn answer(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, crypto.Crypto }
+    fails { Halt, mangastash.console.Halt, mangastash.accounts.Error, sql.Error }
+{
+    let route = req.route_id()
+    if route == HEALTH { return http.Response.text(200, "ok") }
+    if route == LOGIN {
+        let body = req.json<LoginBody>() catch { _ => fail Halt { answer: refuse(400, "Send a username and password.") } }
+        return http.Response.json(200, Token { token: mangastash.accounts.sign_in(body.username, body.password, body.device, .App)? })
+    }
+    if route >= mangastash.console.FIRST { return mangastash.console.answer(req)? }
+    let phone = mangastash.accounts.who(req.bearer() ?? "", .App)?
+    // The console shows covers too, with its own sign-in
+    let browser: Option<mangastash.accounts.User> = if route == COVER && phone is .None { mangastash.accounts.who(mangastash.console.token(req), .Console)? } else { .None }
+    if phone is .None && browser is .None { return refuse(401, "Sign in again in the extension's settings.") }
+
+    if route == LIBRARY || route == SEARCH {
+        let page = std.num.parse_i64(query_value(req, "page")) ?? 1
+        let offset = (std.num.clamp(page, 1, 100_000) - 1) * PER_PAGE
+        let limit = PER_PAGE + 1
+        if route == SEARCH {
+            let q = like(query_value(req, "q"))
+            let everything: i64 = if query_value(req, "library") == "1" { 0 } else { 1 }
+            return cards(sql"SELECT * FROM series WHERE (title LIKE $q ESCAPE '\\' OR author LIKE $q ESCAPE '\\') AND (in_library = 1 OR $everything = 1) ORDER BY title LIMIT $limit OFFSET $offset".query_as<Card>()?)
+        }
+        if query_value(req, "sort") == "latest" {
+            return cards(sql"SELECT * FROM series ORDER BY updated_at DESC, id DESC LIMIT $limit OFFSET $offset".query_as<Card>()?)
+        }
+        return cards(sql"SELECT * FROM series ORDER BY title LIMIT $limit OFFSET $offset".query_as<Card>()?)
+    }
+
+    let id = id_param(req, 0)?
+    if route == SERIES {
+        let .Some(series) = sql"SELECT * FROM series WHERE id = $id".query_opt<Card>()? else { return refuse(404, "Not found.") }
+        let chapters = sql"SELECT id, number, title, language, state = 'ready' AS ready, sort FROM chapters WHERE series_id = $id ORDER BY sort DESC, id DESC".query_as<Item>()?
+        return http.Response.json(200, Details { series, chapters })
+    }
+    if route == COVER { return cover(id)? }
+
+    if route == PREPARE {
+        if mangastash.settings.get("library")?.is_empty() { return refuse(409, "The server has no library folder yet. Its admin can pick one in the web console.") }
+        mangastash.downloads.prepare(id)?
+    }
+    let .Some(c) = mangastash.store.chapter(id)? else { return refuse(404, "Not found.") }
+    if route == PREPARE { return progress(c, []) }
+    if route == STATUS {
+        if c.state != "ready" { return progress(c, []) }
+        return progress(c, mangastash.packer.page_names(open_file(c.file)?))
+    }
+    let at = id_param(req, 1)?
+    if c.state != "ready" { return refuse(409, "The chapter is not ready yet.") }
+    let archive = open_file(c.file)?
+    let names = mangastash.packer.page_names(archive)
+    if at < 0 || at.to_u64() >= names.len() { return refuse(404, "Not found.") }
+    let name = names[at.to_u64()]
+    let data = mangastash.packer.read_page(archive, name) catch { _ => fail Halt { answer: refuse(500, "That page is damaged.") } }
+    http.Response.bytes(200, move data).with_content_type(mangastash.packer.content_type(name))
+}
+
+/// The first page of the first chapter on disk, or the source's cover, which the worker saved, when nothing is here yet.
+priv fn cover(id: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { Halt, sql.Error } {
+    let first = sql"SELECT file FROM chapters WHERE series_id = $id AND state = 'ready' ORDER BY sort LIMIT 1".scalar_opt<str>()?
+    if first is .Some(file) {
+        let archive = open_file(file)?
+        let names = mangastash.packer.page_names(archive)
+        if names.len() > 0 {
+            let data = mangastash.packer.read_page(archive, names[0]) catch { _ => fail Halt { answer: refuse(500, "The cover is damaged.") } }
+            return http.Response.bytes(200, move data).with_content_type(mangastash.packer.content_type(names[0]))
+        }
+    }
+    let .Some(data) = sql"SELECT image FROM covers WHERE series_id = $id".scalar_opt<Vec<u8>>()? else { return refuse(404, "No cover.") }
+    http.Response.bytes(200, move data).with_content_type("image/jpeg")
+}

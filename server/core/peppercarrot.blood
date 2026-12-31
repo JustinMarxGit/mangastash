@@ -1,0 +1,60 @@
+/// Pepper&Carrot by David Revoy, https://www.peppercarrot.com, licensed CC BY 4.0.
+/// The credit the licence asks for is written into every file.
+namespace mangastash.peppercarrot
+
+pub const NAME: str = "peppercarrot"
+pub const TITLE: str = "Pepper&Carrot"
+pub const CREDIT: str = "Pepper&Carrot by David Revoy, www.peppercarrot.com, CC BY 4.0"
+pub const ABOUT: str = "A young witch, Pepper, and her cat, Carrot, in the magical world of Hereva. A free and open webcomic by David Revoy (CC BY 4.0)."
+
+@derive(std.Json)
+priv struct Episode {
+    name: str,
+    total_pages: u64,
+    translated_languages: Vec<str>,
+}
+
+pub struct Found {
+    pub number: str,
+    pub title: str,
+    pub source_ref: str,
+}
+
+/// "ep01_Potion-of-Flight" -> ("1", "Potion of Flight").
+priv fn split_name(name: str) -> (str, str) {
+    let cut = name.find("_") ?? name.len()
+    let title = if cut < name.len() { name[cut + 1..name.len()].clone().replace("-", " ") } else { name.clone() }
+    (mangastash.chapters.parse(name[0..cut]).number, title)
+}
+
+/// Every episode that exists in `language`, in order.
+pub fn chapters(base: str, language: str) -> Vec<Found> needs { mangastash.web.Web } fails { mangastash.web.Error } {
+    let list_url = "$base/0_sources/episodes.json"
+    let raw = mangastash.web.Web.get(list_url, 4 * 1024 * 1024)?
+    let text = std.text.from_utf8(raw) catch { _ => fail mangastash.web.Error { why: "The episode list is not text.", detail: list_url } }
+    let list = std.json.decode<Vec<Episode>>(text) catch { _ => fail mangastash.web.Error { why: "The episode list has changed shape.", detail: list_url } }
+    let out: Vec<Found> = []
+    for e in list {
+        if !e.translated_languages.contains(language) { continue }
+        let (number, title) = split_name(e.name)
+        out.push(Found { number, title, source_ref: "${e.name}|${e.total_pages}" })
+    }
+    out
+}
+
+/// The addresses of an episode's pages: the title page, then pages 1 to the last.
+pub fn pages(base: str, source_ref: str, language: str) -> Vec<str> fails { mangastash.web.Error } {
+    let bar = source_ref.find("|") catch { _ => fail mangastash.web.Error { why: "The saved episode is damaged.", detail: source_ref.clone() } }
+    let name = source_ref[0..bar].clone()
+    let total = std.num.parse_u64(source_ref[bar + 1..source_ref.len()]) catch { _ => fail mangastash.web.Error { why: "The saved episode is damaged.", detail: source_ref.clone() } }
+    let (number, _) = split_name(name)
+    let out: Vec<str> = []
+    for i in 0..=total {
+        out.push("$base/0_sources/$name/hi-res/${language}_Pepper-and-Carrot_by-David-Revoy_E${two(number)}P${two("$i")}.jpg")
+    }
+    out
+}
+
+pub fn cover(base: str) -> str { "$base/0_sources/ep01_Potion-of-Flight/low-res/en_Pepper-and-Carrot_by-David-Revoy_E01.jpg" }
+
+priv fn two(n: str) -> str { if n.len() < 2 { "0$n" } else { n.clone() } }

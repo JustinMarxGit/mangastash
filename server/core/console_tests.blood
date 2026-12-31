@@ -1,0 +1,76 @@
+namespace mangastash.console
+
+priv const GO: str = "X-MangaStash: 1\r\n"
+
+priv fn text(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes()) }
+
+/// The Cookie line a browser would send after this answer.
+priv fn keep(r: http.Response) -> str {
+    let set = r.header("Set-Cookie") ?? ""
+    let end = set.find(";") ?? set.len()
+    "Cookie: ${set[0..end]}\r\n"
+}
+
+test "a new server is set up from the console" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, crypto.Unaudited, mangastash.api.Server } {
+        mangastash.store.init()?
+        mangastash.accounts.ensure_admin()?
+        std.sys.Fs.make_dir_all("/media/manga")?
+        assert text(http.call(.Get, "/api/admin/hello")).contains("\"fresh\":true")
+        assert http.call(.Get, "/api/admin/users").status == 401
+
+        let default = r#"{"username":"admin","password":"mangastash"}"#
+        // Another site's form can't send the header
+        assert http.call(.Post, "/api/admin/login", "", default).status == 403
+        let first = http.call(.Post, "/api/admin/login", GO, default)
+        assert first.status == 200
+        let set = first.header("Set-Cookie") ?? ""
+        assert set.contains("HttpOnly") && set.contains("SameSite=Strict") && !set.contains("Secure")
+        assert (http.call(.Post, "/api/admin/login", "${GO}X-Forwarded-Proto: https\r\n", default).header("Set-Cookie") ?? "").contains("; Secure")
+
+        // The default password opens nothing but the password form
+        assert http.call(.Get, "/api/admin/users", keep(first)).status == 403
+        assert http.call(.Post, "/api/admin/settings", "$GO${keep(first)}", r#"{"library":"/media/manga","outside":""}"#).status == 403
+        let second = http.call(.Post, "/api/admin/password", "$GO${keep(first)}", r#"{"current":"mangastash","new":"a brand new password"}"#)
+        assert second.status == 200
+        assert http.call(.Get, "/api/admin/users", keep(first)).status == 401
+        let me = "$GO${keep(second)}"
+        assert text(http.call(.Get, "/api/admin/hello", me)).contains("\"fresh\":false")
+
+        assert text(http.call(.Post, "/api/admin/folders", me, r#"{"path":"/media"}"#)).contains("\"manga\"")
+        assert http.call(.Post, "/api/admin/settings", me, r#"{"library":"/nowhere","outside":""}"#).status == 400
+        assert text(http.call(.Post, "/api/admin/settings", me, r#"{"library":"/media/manga","outside":""}"#)).contains("\"ready\"")
+        let activity = text(http.call(.Get, "/api/admin/downloads", me))
+        assert activity.contains("\"library\":\"ready\"") && activity.contains("\"phones\":0")
+        // Saving the folders asks the worker to look through them
+        assert text(http.call(.Get, "/api/admin/settings", me)).contains("\"looking\":true")
+        mangastash.settings.set("scan_wanted", "")?
+        assert text(http.call(.Get, "/api/admin/settings", me)).contains("\"looking\":false")
+    }
+}
+
+test "members and phones can't use the admin api" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, crypto.Unaudited, mangastash.api.Server } {
+        mangastash.store.init()?
+        let _ = mangastash.accounts.create("owner", "correct horse battery", "admin")?
+        let owner = "$GO${keep(http.call(.Post, "/api/admin/login", GO, r#"{"username":"owner","password":"correct horse battery"}"#))}"
+        assert text(http.call(.Post, "/api/admin/users", owner, r#"{"username":"reader","password":"another long one","role":"member"}"#)).contains("reader")
+        let reader = "$GO${keep(http.call(.Post, "/api/admin/login", GO, r#"{"username":"reader","password":"another long one"}"#))}"
+        assert http.call(.Get, "/api/admin/users", reader).status == 403
+        assert http.call(.Post, "/api/admin/users/1", reader, r#"{"password":"taken over now","role":"","active":""}"#).status == 403
+
+        // A phone's token is no console sign-in, and a console cookie is no phone
+        let phone = mangastash.accounts.sign_in("owner", "correct horse battery", "Phone", .App)?
+        assert http.call(.Get, "/api/admin/users", "Cookie: mangastash=$phone\r\n").status == 401
+        assert http.call(.Get, "/api/ext/library", owner).status == 401
+        assert http.call(.Get, "/api/ext/library", "Authorization: Bearer $phone\r\n").status == 200
+
+        assert http.call(.Delete, "/api/admin/users/1", owner).status == 400
+        assert text(http.call(.Post, "/api/admin/users/2", owner, r#"{"password":"","role":"","active":"no"}"#)).contains("\"disabled\":true")
+        assert http.call(.Get, "/api/admin/hello", reader).status == 200
+        assert text(http.call(.Get, "/api/admin/hello", reader)).contains("\"user\":\"\"")
+        assert !text(http.call(.Delete, "/api/admin/users/2", owner)).contains("reader")
+        assert http.call(.Post, "/api/admin/logout", owner).status == 200
+        assert http.call(.Get, "/api/admin/users", owner).status == 401
+    }
+}

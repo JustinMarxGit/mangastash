@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Updates MangaStash to the newest release.
+#
+#   mangastash-update                    update (asks first)
+#   mangastash-update -y                 same, without asking
+#   mangastash-update --check            only say whether there is an update
+#   mangastash-update --version 0.1.0    install a specific release
+#
+# Settings, people and the library are kept. If the new version doesn't start, the previous
+# one is put back together with its database.
+set -euo pipefail
+
+# shellcheck disable=SC1091
+[[ ! -f /etc/mangastash/mangastash.env ]] || . /etc/mangastash/mangastash.env
+REPO="${MANGASTASH_REPO:-JustinMarxGit/mangastash}"
+PORT="${MANGASTASH_PORT:-8010}"
+
+GN=$'\e[32m' YW=$'\e[33m' RD=$'\e[31m' BL=$'\e[36m' CL=$'\e[0m'
+ok() { echo -e " ${GN}✓${CL} $*"; }
+info() { echo -e " ${BL}…${CL} $*"; }
+die() { echo -e " ${RD}✗${CL} $*" >&2; exit 1; }
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+check=0 yes=0 target=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --check) check=1 ;;
+        -y | --yes) yes=1 ;;
+        --version) target="${2:?--version needs a number like 0.1.0}"; target="${target#v}"; shift ;;
+        -h | --help) usage ;;
+        *) echo "Unknown option: $1" >&2; usage 1 ;;
+    esac
+    shift
+done
+[[ $EUID -eq 0 ]] || die "Run mangastash-update as root."
+[[ -f /opt/mangastash/VERSION ]] || die "MangaStash isn't installed in /opt/mangastash."
+
+base="https://github.com/$REPO/releases/latest/download"
+[[ -z $target ]] || base="https://github.com/$REPO/releases/download/v$target"
+base="${MANGASTASH_DOWNLOAD:-$base}"
+# On the same disk as /opt/mangastash, so the versions swap places in an instant
+tmp="$(mktemp -d /opt/.mangastash-update.XXXXXX)"
+trap 'rm -rf "${tmp:?}"' EXIT
+
+current="$(cat /opt/mangastash/VERSION)"
+curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" || die "Couldn't read the release from GitHub. Check the network, or whether that version exists."
+file="$(grep -oE 'mangastash-[0-9.]+-linux-x86_64\.tar\.gz$' "$tmp/SHA256SUMS")" || die "That release has no server in it."
+want="${file#mangastash-}"
+want="${want%-linux-x86_64.tar.gz}"
+
+if [[ $want == "$current" ]]; then ok "MangaStash $current is the newest version."; exit 0; fi
+if [[ $check -eq 1 ]]; then echo "Update available: $current → $want. Run: mangastash-update"; exit 10; fi
+echo "MangaStash: $current → $want"
+if [[ $yes -eq 0 && -t 0 ]]; then
+    read -r -p "Update now? A download in progress starts again afterwards. [Y/n] " answer
+    [[ ${answer:-y} =~ ^[Yy] ]] || exit 0
+fi
+
+info "Downloading $want"
+curl -fsSL -o "$tmp/$file" "$base/$file" || die "The download failed. Nothing was changed."
+(cd "$tmp" && sha256sum --quiet --check --ignore-missing --strict SHA256SUMS) || die "The download is damaged. Nothing was changed."
+tar -xzf "$tmp/$file" -C "$tmp" --no-same-owner || die "The download can't be unpacked. Nothing was changed."
+
+start() {
+    bash /opt/mangastash/install/deploy.sh && systemctl restart mangastash.service || return 1
+    for _ in $(seq 1 30); do
+        curl -fs "http://127.0.0.1:$PORT/api/health" >/dev/null && return 0
+        sleep 1
+    done
+    return 1
+}
+
+info "Installing"
+systemctl stop mangastash.service
+cp -a /var/lib/mangastash "$tmp/data"
+mv /opt/mangastash "$tmp/previous"
+mv "$tmp/mangastash" /opt/mangastash
+if ! start; then
+    echo -e " ${YW}!${CL} $want doesn't start. Going back to $current."
+    systemctl stop mangastash.service || true
+    mv /opt/mangastash "$tmp/failed"
+    mv "$tmp/previous" /opt/mangastash
+    mv /var/lib/mangastash "$tmp/failed-data"
+    cp -a "$tmp/data" /var/lib/mangastash
+    start || die "MangaStash $current doesn't start either. See: journalctl -u mangastash"
+    die "MangaStash is back on $current, with everything as it was."
+fi
+ok "MangaStash is now on $want"

@@ -1,0 +1,255 @@
+/// Users and the devices they signed in with.
+///
+/// Passwords are kept as Argon2id hashes. A device gets a random 256-bit token once; only its keyed
+/// hash is stored, so a copy of the database signs nobody in.
+namespace mangastash.accounts
+
+@derive(Eq, Show)
+pub enum Reason {
+    BadUsername,
+    WeakPassword,
+    UsernameTaken,
+    BadRole,
+    LastAdmin,
+    WrongLogin,
+    TooManyTries,
+    ChangeFirst,
+    SamePassword,
+    NoSuchUser,
+    Internal,
+}
+
+/// Why an account request was refused.
+@derive(Eq, Show)
+pub struct Error {
+    pub reason: Reason,
+}
+
+/// The message shown to the person, which never says whether a username exists.
+pub fn Error.message(e: Error) -> str {
+    match e.reason {
+        .BadUsername => "Usernames are 3 to 32 letters, numbers, dots, dashes or underscores.",
+        .WeakPassword => "Use a password of 10 to 256 characters.",
+        .UsernameTaken => "That username is taken.",
+        .BadRole => "The role must be admin or member.",
+        .LastAdmin => "There must always be at least one active admin.",
+        .WrongLogin => "Wrong username or password.",
+        .TooManyTries => "Too many failed logins. Try again in 15 minutes.",
+        .ChangeFirst => "Sign in to the web console and choose a new password first.",
+        .SamePassword => "Choose a password that is different from the current one.",
+        .NoSuchUser => "That user no longer exists.",
+        .Internal => "The server could not do that. Its log says why.",
+    }
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct User {
+    pub id: i64,
+    pub username: str,
+    pub role: str,
+    /// Still on a password someone else knows. They can only change it.
+    pub must_change: bool,
+}
+
+/// What a token is for. A phone's token never opens the console.
+@derive(Eq, Show, Copy)
+pub enum Kind {
+    App,
+    Console,
+}
+
+priv fn Kind.name(k: Kind) -> str { match k { .App => "app", .Console => "console" } }
+
+/// Every new server starts with this login. It is public knowledge, so it only allows choosing a new password.
+pub const DEFAULT_USERNAME: str = "admin"
+pub const DEFAULT_PASSWORD: str = "mangastash"
+
+priv const CONSOLE_SECONDS: i64 = 30 * 86400
+
+@derive(sql.Row)
+priv struct Login {
+    id: i64,
+    salt: str,
+    hash: str,
+    disabled: i64,
+    must_change: i64,
+}
+
+priv const LOCK_SECONDS: i64 = 900
+priv const LOCK_TRIES: i64 = 5
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(n) catch { _ => fail Error { reason: .Internal } }
+    std.enc.hex_str(raw)
+}
+
+priv fn hash_password(password: str, salt: str) -> str needs { crypto.Crypto } fails { Error } {
+    let made = crypto.argon2.hash(std.bytes.of_str(password), std.bytes.of_str(salt)) catch { _ => fail Error { reason: .Internal } }
+    std.enc.hex_str(made)
+}
+
+priv fn hash_token(token: str) -> str needs { crypto.Crypto } fails { Error } {
+    let tag = crypto.Crypto.hmac_sha256(b"mangastash device token", std.bytes.of_str(token)) catch { _ => fail Error { reason: .Internal } }
+    std.enc.hex_str(tag)
+}
+
+priv fn valid_username(name: str) -> bool {
+    if name.len() < 3 || name.len() > 32 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn create(username: str, password: str, role: str) -> i64
+    needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { Error, sql.Error }
+{
+    if !valid_username(username) { fail Error { reason: .BadUsername } }
+    if password.len() < 10 || password.len() > 256 { fail Error { reason: .WeakPassword } }
+    if role != "admin" && role != "member" { fail Error { reason: .BadRole } }
+    if sql"SELECT id FROM users WHERE username = $username".scalar_opt<i64>()? is .Some(_) { fail Error { reason: .UsernameTaken } }
+    let salt = random_hex(16)?
+    let hash = hash_password(password, salt)?
+    let at = mangastash.store.now()
+    sql"INSERT INTO users (username, salt, hash, role, created_at) VALUES ($username, $salt, $hash, $role, $at) RETURNING id".scalar<i64>()?
+}
+
+/// Adds the default admin to a server that has no users.
+pub fn ensure_admin() needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { Error, sql.Error } {
+    if (sql"SELECT count(*) FROM users".scalar<i64>()?) > 0 { return }
+    let id = create(DEFAULT_USERNAME, DEFAULT_PASSWORD, "admin")?
+    let _ = sql"UPDATE users SET must_change = 1 WHERE id = $id".exec()?
+}
+
+/// Puts the default login back, for an admin who is locked out. Run from the server's own command line.
+pub fn reset_admin() needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { Error, sql.Error } {
+    let name = DEFAULT_USERNAME
+    let _ = sql"DELETE FROM login_failures WHERE username = $name".exec()?
+    let id = match sql"SELECT id FROM users WHERE username = $name".scalar_opt<i64>()? {
+        .Some(found) => found,
+        .None => create(DEFAULT_USERNAME, DEFAULT_PASSWORD, "admin")?,
+    }
+    store_password(id, DEFAULT_PASSWORD, true)?
+    let _ = sql"UPDATE users SET role = 'admin', disabled = 0 WHERE id = $id".exec()?
+}
+
+/// Saves a new password and signs out every device that used the old one.
+priv fn store_password(user: i64, password: str, must_change: bool)
+    needs { sql.Db, std.sys.Random, crypto.Crypto } fails { Error, sql.Error }
+{
+    if password.len() < 10 || password.len() > 256 { fail Error { reason: .WeakPassword } }
+    let salt = random_hex(16)?
+    let hash = hash_password(password, salt)?
+    let flag: i64 = if must_change { 1 } else { 0 }
+    let _ = sql"UPDATE users SET salt = $salt, hash = $hash, must_change = $flag WHERE id = $user".exec()?
+    let _ = sql"DELETE FROM devices WHERE user_id = $user".exec()?
+}
+
+/// Someone changes their own password, proving they know the current one. Every device is signed out.
+pub fn change_password(user: User, current: str, new: str)
+    needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { Error, sql.Error }
+{
+    let _ = check(user.username, current)?
+    if new == current || new == DEFAULT_PASSWORD { fail Error { reason: .SamePassword } }
+    store_password(user.id, new, false)?
+}
+
+/// An admin sets someone's password. Their devices are signed out until they use the new one.
+pub fn set_password(user: i64, password: str) needs { sql.Db, std.sys.Random, crypto.Crypto } fails { Error, sql.Error } {
+    require(user)?
+    if password == DEFAULT_PASSWORD { fail Error { reason: .WeakPassword } }
+    store_password(user, password, false)?
+}
+
+priv fn require(user: i64) needs { sql.Db } fails { Error, sql.Error } {
+    if sql"SELECT id FROM users WHERE id = $user".scalar_opt<i64>()? is .None { fail Error { reason: .NoSuchUser } }
+}
+
+/// Fails when `user` is the only admin who can still sign in.
+priv fn keep_an_admin(user: i64) needs { sql.Db } fails { Error, sql.Error } {
+    let others = sql"SELECT count(*) FROM users WHERE role = 'admin' AND disabled = 0 AND id != $user".scalar<i64>()?
+    if others == 0 { fail Error { reason: .LastAdmin } }
+}
+
+pub fn set_role(user: i64, role: str) needs { sql.Db } fails { Error, sql.Error } {
+    require(user)?
+    if role != "admin" && role != "member" { fail Error { reason: .BadRole } }
+    if role != "admin" { keep_an_admin(user)? }
+    let _ = sql"UPDATE users SET role = $role WHERE id = $user".exec()?
+}
+
+pub fn remove(user: i64) needs { sql.Db } fails { Error, sql.Error } {
+    keep_an_admin(user)?
+    let _ = sql"DELETE FROM devices WHERE user_id = $user".exec()?
+    let _ = sql"DELETE FROM users WHERE id = $user".exec()?
+}
+
+/// Checks a login, counting failures.
+priv fn check(username: str, password: str) -> Login
+    needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { Error, sql.Error }
+{
+    let name = std.text.ascii_lower_str(username)
+    let at = mangastash.store.now()
+    let since = at - LOCK_SECONDS
+    let _ = sql"DELETE FROM login_failures WHERE at < $since".exec()?
+    if sql"SELECT count(*) FROM login_failures WHERE username = $name".scalar<i64>()? >= LOCK_TRIES { fail Error { reason: .TooManyTries } }
+    let found = sql"SELECT id, salt, hash, disabled, must_change FROM users WHERE username = $username".query_opt<Login>()?
+    // An unknown name costs the same work as a known one, so timing doesn't reveal who exists
+    let login = found ?? Login { id: 0, salt: "0000000000000000", hash: "", disabled: 1, must_change: 0 }
+    let tried = hash_password(password[0..std.num.min(password.len(), 256)], login.salt)?
+    let same = std.crypto.ct_eq(std.bytes.of_str(tried), std.bytes.of_str(login.hash))
+    if !same || login.disabled != 0 {
+        let _ = sql"INSERT INTO login_failures (username, at) VALUES ($name, $at)".exec()?
+        fail Error { reason: .WrongLogin }
+    }
+    let _ = sql"DELETE FROM login_failures WHERE username = $name".exec()?
+    login
+}
+
+/// Checks a login and returns a new token for this device.
+pub fn sign_in(username: str, password: str, device: str, kind: Kind) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { Error, sql.Error }
+{
+    let login = check(username, password)?
+    if kind == .App && login.must_change != 0 { fail Error { reason: .ChangeFirst } }
+    let at = mangastash.store.now()
+    let old = at - CONSOLE_SECONDS
+    let _ = sql"DELETE FROM devices WHERE kind = 'console' AND created_at < $old".exec()?
+    let token = random_hex(32)?
+    let hashed = hash_token(token)?
+    let label = if device.is_empty() { "Unnamed device" } else { device.clone() }
+    let _ = sql"INSERT INTO devices (user_id, token_hash, kind, name, created_at) VALUES (${login.id}, $hashed, ${kind.name()}, $label, $at)".exec()?
+    token
+}
+
+/// Who a token of this kind belongs to, or None when it is unknown, revoked, too old or its user is disabled.
+pub fn who(token: str, kind: Kind) -> Option<User> needs { sql.Db, std.sys.Clock, crypto.Crypto } fails { Error, sql.Error } {
+    if token.len() != 64 { return .None }
+    let hashed = hash_token(token)?
+    let since = if kind == .Console { mangastash.store.now() - CONSOLE_SECONDS } else { 0 }
+    sql"SELECT users.id AS id, users.username AS username, users.role AS role, users.must_change AS must_change FROM devices JOIN users ON users.id = devices.user_id WHERE devices.token_hash = $hashed AND devices.kind = ${kind.name()} AND devices.created_at >= $since AND users.disabled = 0".query_opt<User>()?
+}
+
+/// Signs out the device that holds this token.
+pub fn sign_out(token: str) needs { sql.Db, crypto.Crypto } fails { Error, sql.Error } {
+    let hashed = hash_token(token)?
+    let _ = sql"DELETE FROM devices WHERE token_hash = $hashed".exec()?
+}
+
+/// Signs one device out.
+pub fn revoke(device: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM devices WHERE id = $device".exec()?
+}
+
+/// Turns a user off (or on again). Turning off also signs out all their devices.
+pub fn set_disabled(user: i64, disabled: bool) needs { sql.Db } fails { Error, sql.Error } {
+    require(user)?
+    if disabled {
+        keep_an_admin(user)?
+        let _ = sql"DELETE FROM devices WHERE user_id = $user".exec()?
+    }
+    let flag: i64 = if disabled { 1 } else { 0 }
+    let _ = sql"UPDATE users SET disabled = $flag WHERE id = $user".exec()?
+}

@@ -1,0 +1,101 @@
+/// Turns downloaded pages into a CBZ with ComicInfo.xml, and reads pages back out of one.
+namespace mangastash.packer
+
+pub struct Info {
+    pub series: str,
+    pub number: str,
+    pub title: str,
+    pub writer: str,
+    pub language: str,
+    pub web: str,
+    pub notes: str,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    NoPages,
+    NotAnImage { page: u64 },
+    BadArchive,
+}
+
+/// The file extension for an image, judged by its first bytes and not by what the site called it.
+pub fn image_kind(data: [u8]) -> Option<str> {
+    if data.len() < 12 { return .None }
+    if data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff { return .Some("jpg") }
+    if data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' { return .Some("png") }
+    if data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8' { return .Some("gif") }
+    if data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' && data[8] == 'W' && data[9] == 'E' { return .Some("webp") }
+    .None
+}
+
+pub fn content_type(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".png") { return "image/png" }
+    if lower.ends_with(".gif") { return "image/gif" }
+    if lower.ends_with(".webp") { return "image/webp" }
+    "image/jpeg"
+}
+
+priv fn is_page(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.starts_with("__macosx") || lower.contains("/.") { return false }
+    for ending in [".jpg", ".jpeg", ".png", ".gif", ".webp"] {
+        if lower.ends_with(ending) { return true }
+    }
+    false
+}
+
+priv fn escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn tag(mut out: str, name: str, value: str) {
+    if !value.is_empty() { out.push("  <$name>${escape(value)}</$name>\n") }
+}
+
+/// The metadata Jellyfin reads from inside the file.
+pub fn comic_info(info: Info, pages: u64) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ComicInfo>\n"
+    tag(mut out, "Title", info.title)
+    tag(mut out, "Series", info.series)
+    tag(mut out, "Number", info.number)
+    tag(mut out, "Writer", info.writer)
+    tag(mut out, "Web", info.web)
+    tag(mut out, "Notes", info.notes)
+    tag(mut out, "LanguageISO", info.language)
+    tag(mut out, "PageCount", "$pages")
+    out.push("</ComicInfo>\n")
+    out
+}
+
+/// Packs the pages in order. Refuses the whole chapter if any page isn't an image, so an error page
+/// from a site never ends up in the library.
+pub fn pack(info: Info, pages: Vec<Vec<u8>>) -> Vec<u8> fails { Error } {
+    if pages.is_empty() { fail Error.NoPages }
+    let out = zip.Archive.new()
+    out.put("ComicInfo.xml", std.bytes.of_str(comic_info(info, pages.len())), .Deflated) catch { _ => fail Error.BadArchive }
+    for i in 0..pages.len() {
+        let .Some(kind) = image_kind(pages[i]) else { fail Error.NotAnImage { page: i + 1 } }
+        let name = "${mangastash.chapters.padded("${i + 1}")}.$kind"
+        out.put(name, pages[i], .Stored) catch { _ => fail Error.BadArchive }
+    }
+    zip.Archive.to_bytes(out)
+}
+
+/// Page names in reading order.
+pub fn page_names(archive: zip.Archive) -> Vec<str> {
+    let names: Vec<str> = []
+    for entry in archive.entries() {
+        if is_page(entry.path) { names.push(entry.path.clone()) }
+    }
+    names.sort()
+    names
+}
+
+pub fn open(move data: Vec<u8>) -> zip.Archive fails { Error } {
+    zip.Archive.from_bytes(data) catch { _ => fail Error.BadArchive }
+}
+
+pub fn read_page(archive: zip.Archive, name: str) -> Vec<u8> fails { Error } {
+    archive.bytes(name, zip.Options.default()) catch { _ => fail Error.BadArchive }
+}

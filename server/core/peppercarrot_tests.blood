@@ -1,0 +1,13 @@
+namespace mangastash.peppercarrot
+
+test "episodes are read from the site's list" {
+    provide { http.Client.Stub(.empty()), mangastash.web.Native } {
+        http.ClientStubCtrl.on_get("/0_sources/episodes.json", 200, r#"[{"name":"ep01_Potion-of-Flight","total_pages":4,"translated_languages":["en","fr"]},{"name":"ep02_Rainbow-potions","total_pages":6,"translated_languages":["fr"]}]"#)
+        let found = chapters("https://pc.test", "en")?
+        assert found.len() == 1
+        assert found[0].number == "1" && found[0].title == "Potion of Flight"
+        let urls = pages("https://pc.test", found[0].source_ref, "en")?
+        assert urls.len() == 5
+        assert urls[4] == "https://pc.test/0_sources/ep01_Potion-of-Flight/hi-res/en_Pepper-and-Carrot_by-David-Revoy_E01P04.jpg"
+    }
+}

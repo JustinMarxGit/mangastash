@@ -1,0 +1,64 @@
+/// What the admin chose in the console.
+namespace mangastash.settings
+
+/// Left in the library folder. When it is missing, the folder is an empty mount point whose network
+/// share is offline, so nothing is saved there and no chapter is counted as deleted.
+pub const MARKER: str = ".mangastash"
+priv const MARKER_TEXT: str = "MangaStash uses this file to tell this folder from a network share that is offline. Keep it here.\n"
+
+pub struct Refused {
+    pub why: str,
+}
+
+@derive(Eq, Show, Copy)
+pub enum Library {
+    Unset,
+    Missing,
+    Ready,
+}
+
+pub fn get(key: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM settings WHERE key = $key".scalar_opt<str>()? ?? ""
+}
+
+pub fn set(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO settings (key, value) VALUES ($key, $value) ON CONFLICT (key) DO UPDATE SET value = $value".exec()?
+}
+
+pub fn library_state(library: str) -> Library needs { std.sys.Fs } {
+    if library.is_empty() { return .Unset }
+    if std.sys.Fs.exists(std.path.join(library, MARKER)) ?? false { .Ready } else { .Missing }
+}
+
+/// True when `path` is `folder` or somewhere below it.
+pub fn inside(path: str, folder: str) -> bool {
+    path == folder || folder == "/" || path.starts_with("$folder/")
+}
+
+/// The real path of a folder the server can write to.
+priv fn usable(path: str, what: str) -> str needs { std.sys.Fs } fails { Refused } {
+    if !path.starts_with("/") { fail Refused { why: "The $what folder must be a full path, starting with /." } }
+    if !(std.sys.Fs.exists(path) ?? false) { fail Refused { why: "The $what folder does not exist on the server: $path" } }
+    let real = std.sys.Fs.resolve(path) catch { _ => fail Refused { why: "The server can't open the $what folder: $path" } }
+    if real == "/" { fail Refused { why: "Pick a folder inside /, not / itself." } }
+    let _ = std.sys.Fs.list(real) catch { _ => fail Refused { why: "The server can't open $real as a folder." } }
+    let probe = std.path.join(real, ".mangastash-write-test")
+    std.sys.Fs.write(probe, []) catch { _ => fail Refused { why: "The server isn't allowed to write in $real." } }
+    std.sys.Fs.remove_tree(probe) ?? ()
+    real
+}
+
+/// Saves both folders after checking them. `outside` may be empty.
+pub fn set_folders(library: str, outside: str) needs { sql.Db, std.sys.Fs } fails { Refused, sql.Error } {
+    let main = usable(library.trim(), "library")?
+    let second = if outside.trim().is_empty() { "" } else { usable(outside.trim(), "second")? }
+    if !second.is_empty() && inside(second, main) { fail Refused { why: "The second folder is inside the library, so Jellyfin would see it. Pick one outside $main." } }
+    if !second.is_empty() && inside(main, second) { fail Refused { why: "The library is inside the second folder. Pick two separate folders." } }
+    let marker = std.path.join(main, MARKER)
+    if !(std.sys.Fs.exists(marker) ?? false) {
+        std.sys.Fs.write(marker, std.bytes.of_str(MARKER_TEXT)) catch { _ => fail Refused { why: "The server isn't allowed to write in $main." } }
+    }
+    set("library", main)?
+    set("outside", second)?
+    set("scan_wanted", "1")?
+}

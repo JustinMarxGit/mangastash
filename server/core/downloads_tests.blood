@@ -1,0 +1,52 @@
+namespace mangastash.downloads
+
+priv fn config() -> Config { Config { library: "/m", peppercarrot: "https://pc.test" } }
+
+priv fn picture() -> str { "GIF89a0123456789" }
+
+priv fn serve_episode(pages: u64) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_get("/0_sources/episodes.json", 200, r#"[{"name":"ep01_Potion-of-Flight","total_pages":2,"translated_languages":["en"]}]"#)
+    http.ClientStubCtrl.on_get("/0_sources/ep01_Potion-of-Flight/low-res/en_Pepper-and-Carrot_by-David-Revoy_E01.jpg", 200, picture())
+    for i in 0..pages {
+        http.ClientStubCtrl.on_get("/0_sources/ep01_Potion-of-Flight/hi-res/en_Pepper-and-Carrot_by-David-Revoy_E01P0$i.jpg", 200, picture())
+    }
+}
+
+priv fn only() -> mangastash.store.Chapter needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM chapters".query_one<mangastash.store.Chapter>()?
+}
+
+test "a chapter is fetched once and lands in the library" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()), mangastash.web.Native } {
+        mangastash.store.init()?
+        serve_episode(3)
+        refresh(config().peppercarrot)?
+        assert only()?.state == "remote"
+        prepare(only()?.id)?
+        prepare(only()?.id)?
+        // A server that is stopping puts the chapter back
+        assert run_one(config(), std.sync.Atomic.new(true))? && only()?.state == "queued"
+        assert run_one(config(), std.sync.Atomic.new(false))? && !run_one(config(), std.sync.Atomic.new(false))?
+        let c = only()?
+        assert c.state == "ready" && c.done == 3 && c.total == 3
+        let archive = mangastash.packer.open(std.sys.Fs.read(c.file)?)?
+        assert mangastash.packer.page_names(archive).len() == 3
+        refresh(config().peppercarrot)?
+        assert only()?.state == "ready"
+    }
+}
+
+test "a missing page fails the chapter with a reason and leaves no file" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()), mangastash.web.Native } {
+        mangastash.store.init()?
+        serve_episode(2)
+        refresh(config().peppercarrot)?
+        prepare(only()?.id)?
+        assert run_one(config(), std.sync.Atomic.new(false))?
+        assert only()?.state == "failed" && only()?.error == "Could not reach the source."
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("E01P02.jpg")
+        assert !std.sys.Fs.exists("/m/Pepper&Carrot")?
+        prepare(only()?.id)?
+        assert only()?.state == "queued"
+    }
+}

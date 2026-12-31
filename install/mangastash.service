@@ -1,0 +1,21 @@
+[Unit]
+Description=MangaStash, a manga server for Mihon and Jellyfin
+Documentation=https://github.com/JustinMarxGit/mangastash
+After=network-online.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+User=mangastash
+Group=mangastash
+EnvironmentFile=/etc/mangastash/mangastash.env
+ExecStart=/opt/mangastash/mangastash serve /var/lib/mangastash ${MANGASTASH_PORT}
+Restart=on-failure
+RestartSec=5
+# It finishes the page it is downloading, then stops
+TimeoutStopSec=130
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

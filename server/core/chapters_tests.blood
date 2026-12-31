@@ -1,0 +1,49 @@
+namespace mangastash.chapters
+
+priv fn number(s: str) -> str { parse(s).number }
+
+test "different spellings of one chapter get one number" {
+    for s in ["Ch 1", "ch1", "Ch.01", "Chapter 1", "Chapter 001", "Ep. 1", "Vol. 2 Ch. 1", "v02c001", "Yotsuba - 001", "#1"] {
+        assert number(s) == "1"
+    }
+}
+
+test "decimals and letters stay separate chapters" {
+    assert number("Chapter 10.5") == "10.5"
+    assert number("Chapter 10.50") == "10.5"
+    assert number("Ch 10a") == "10a"
+    assert number("Chapter 10") == "10"
+}
+
+test "a volume alone is not a chapter" {
+    let l = parse("Volume 3")
+    assert l.volume == "3" && l.number == ""
+    assert l.key() == "v3"
+    assert parse("Chapter 3").key() == "c3"
+}
+
+test "years, groups and words are not chapter numbers" {
+    assert number("One Piece 1089 (2023) [Group 7]") == "1089"
+    assert number("March 5 Ch 12") == "12"
+    assert parse("Oneshot").key() == ""
+    assert number("20th Century Boys 004") == "4"
+}
+
+test "text outside ASCII is safe" {
+    assert number("よつばと! Ch. 12") == "12"
+    assert parse("最終話").key() == ""
+}
+
+test "padding and order" {
+    assert padded("7") == "007" && padded("10.5") == "010.5" && padded("1089") == "1089"
+    assert sort_value("2") < sort_value("10") && sort_value("10") < sort_value("10.5")
+    assert sort_value("10") < sort_value("10a") && sort_value("10a") < sort_value("10b")
+}
+
+test "any label can be parsed" (seed: u64, mut random: std.Tape) {
+    let pool = ["ch", " ", ".", "0", "1", "9", "é", "(", ")", "[", "v", "a", "-", "話"]
+    let s = ""
+    for _ in 0..random.pick(20) { s.push(pool[random.pick(pool.len())]) }
+    let l = parse(s)
+    assert tidy_number(l.volume) == l.volume
+}

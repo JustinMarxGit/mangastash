@@ -1,0 +1,6 @@
+[Unit]
+Description=Reconnect MangaStash network shares that were offline
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/mangastash-setup --reconnect

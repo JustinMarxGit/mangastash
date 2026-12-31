@@ -1,0 +1,85 @@
+namespace mangastash.accounts
+
+test "sign in, use the token, then lose access" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, crypto.Unaudited } {
+        mangastash.store.init()?
+        let _ = create("owner", "correct horse battery", "admin")?
+        let reader = create("reader", "another long password", "member")?
+        let token = sign_in("Reader", "another long password", "Phone", .App)?
+        assert who(token, .App)?.is_some()
+        assert who("0000", .App)?.is_none()
+        // A phone's token must not open the console
+        assert who(token, .Console)?.is_none()
+        set_disabled(reader, true)?
+        assert who(token, .App)?.is_none()
+    }
+}
+
+priv fn refused(username: str, password: str, role: str) -> Option<Reason>
+    needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { sql.Error }
+{
+    try { let _ = create(username, password, role)?; .None } catch { Error { reason } => .Some(reason), e => fail e }
+}
+
+priv fn login_error(username: str, password: str) -> Option<Reason>
+    needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { sql.Error }
+{
+    try { let _ = sign_in(username, password, "", .App)?; .None } catch { Error { reason } => .Some(reason), e => fail e }
+}
+
+test "bad accounts are refused and wrong passwords lock the name" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, crypto.Unaudited } {
+        mangastash.store.init()?
+        let _ = create("owner", "correct horse battery", "admin")?
+        assert refused("a b", "correct horse battery", "member")? == .Some(.BadUsername)
+        assert refused("short", "short", "member")? == .Some(.WeakPassword)
+        assert refused("OWNER", "correct horse battery", "member")? == .Some(.UsernameTaken)
+        for _ in 0..5 { assert login_error("owner", "wrong wrong wrong")? == .Some(.WrongLogin) }
+        assert login_error("owner", "correct horse battery")? == .Some(.TooManyTries)
+    }
+}
+
+priv fn password_error(user: User, current: str, new: str) -> Option<Reason>
+    needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { sql.Error }
+{
+    try { change_password(user, current, new)?; .None } catch { Error { reason } => .Some(reason), e => fail e }
+}
+
+test "the default admin can only choose a new password" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, crypto.Unaudited } {
+        mangastash.store.init()?
+        ensure_admin()?
+        ensure_admin()?
+        assert login_error("admin", "mangastash")? == .Some(.ChangeFirst)
+        let first = sign_in("admin", "mangastash", "Browser", .Console)?
+        let .Some(admin) = who(first, .Console)? else { assert false; return }
+        assert admin.must_change
+        assert password_error(admin, "wrong", "a brand new password")? == .Some(.WrongLogin)
+        assert password_error(admin, "mangastash", "mangastash")? == .Some(.SamePassword)
+        assert password_error(admin, "mangastash", "a brand new password")? == .None
+        assert who(first, .Console)?.is_none()
+        assert login_error("admin", "a brand new password")? == .None
+        reset_admin()?
+        assert login_error("admin", "mangastash")? == .Some(.ChangeFirst)
+    }
+}
+
+priv fn admin_error(user: i64, action: str) -> Option<Reason> needs { sql.Db } fails { sql.Error } {
+    try {
+        if action == "remove" { remove(user)? } else if action == "disable" { set_disabled(user, true)? } else { set_role(user, "member")? }
+        .None
+    } catch { Error { reason } => .Some(reason), e => fail e }
+}
+
+test "the last admin can't be removed, turned off or demoted" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, crypto.Unaudited } {
+        mangastash.store.init()?
+        let owner = create("owner", "correct horse battery", "admin")?
+        let _ = create("reader", "another long password", "member")?
+        for action in ["remove", "disable", "demote"] { assert admin_error(owner, action)? == .Some(.LastAdmin) }
+        let second = create("second", "another long password", "admin")?
+        assert admin_error(owner, "remove")? == .None
+        assert admin_error(second, "demote")? == .Some(.LastAdmin)
+        assert admin_error(999, "demote")? == .Some(.NoSuchUser)
+    }
+}

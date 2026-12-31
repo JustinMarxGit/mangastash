@@ -1,0 +1,125 @@
+/// The download queue. A chapter is asked for once, however many phones want it; one worker fetches
+/// them in turn, one page at a time, so sources are never hammered.
+namespace mangastash.downloads
+
+pub struct Config {
+    /// The datastore folder Jellyfin reads.
+    pub library: str,
+    /// Where Pepper&Carrot lives. Only tests change it.
+    pub peppercarrot: str,
+}
+
+priv const MAX_PAGE: u64 = 40 * 1024 * 1024
+priv const MAX_COVER: u64 = 10 * 1024 * 1024
+priv const PAGE_TRIES: u64 = 3
+
+@derive(Eq, Show)
+pub struct Failed {
+    pub why: str,
+    pub detail: str = "",
+}
+
+/// Adds chapters the sources have and the library doesn't. Existing files keep their place.
+pub fn refresh(site: str) needs { sql.Db, std.sys.Clock, mangastash.web.Web } fails { sql.Error, mangastash.web.Error } {
+    let found = mangastash.peppercarrot.chapters(site, "en")?
+    let series = mangastash.store.ensure_series(mangastash.peppercarrot.TITLE)?
+    let about = mangastash.peppercarrot.ABOUT
+    let cover = mangastash.peppercarrot.cover(site)
+    let _ = sql"UPDATE series SET author = 'David Revoy', description = $about, cover_url = $cover WHERE id = $series".exec()?
+    let source = mangastash.peppercarrot.NAME
+    for f in found {
+        let id = mangastash.store.ensure_chapter(series, "c${f.number}", "en", f.number, f.title)?
+        let _ = sql"UPDATE chapters SET source = $source, source_ref = ${f.source_ref}, title = ${f.title} WHERE id = $id".exec()?
+    }
+    // Kept here so that showing a cover never waits for the internet
+    if (sql"SELECT count(*) FROM covers WHERE series_id = $series".scalar<i64>()?) == 0 {
+        let image = mangastash.web.Web.get(cover, MAX_COVER)?
+        let _ = sql"INSERT INTO covers (series_id, image) VALUES ($series, $image)".exec()?
+    }
+}
+
+/// Queues a chapter unless it is already here or on its way. A failed one is tried again.
+pub fn prepare(id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = mangastash.store.now()
+    let _ = sql"UPDATE chapters SET state = 'queued', error = '', done = 0, total = 0, updated_at = $at WHERE id = $id AND state IN ('remote', 'failed') AND source != ''".exec()?
+}
+
+/// The server is shutting down.
+priv struct Stopping {}
+
+priv fn page(url: str, stop: std.sync.Atomic<bool>) -> Vec<u8> needs { mangastash.web.Web, std.sys.Clock } fails { mangastash.web.Error, Stopping } {
+    let tries: u64 = 1
+    while tries < PAGE_TRIES {
+        if stop.load(.Acquire) { fail Stopping {} }
+        if (try mangastash.web.Web.get(url, MAX_PAGE)) is .Ok(data) { return data }
+        std.sys.Clock.sleep(std.time.seconds(tries.to_i64() * 2))
+        tries += 1
+    }
+    mangastash.web.Web.get(url, MAX_PAGE)?
+}
+
+/// Fetches, checks, packs and saves one chapter. Returns the file's path.
+priv fn fetch(cfg: Config, c: mangastash.store.Chapter, stop: std.sync.Atomic<bool>) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, mangastash.web.Web } fails { Failed, Stopping, sql.Error }
+{
+    let .Some(s) = mangastash.store.series(c.series_id)? else { fail Failed { why: "The series was removed." } }
+    let folder = if s.folder.is_empty() { mangastash.library.safe_name(s.title) } else { s.folder.clone() }
+    let name = mangastash.library.chapter_file(s.title, c.number, c.title)
+    let path = std.path.join(std.path.join(cfg.library, folder), name)
+    if std.sys.Fs.exists(path) ?? false { return path }
+
+    let urls = mangastash.peppercarrot.pages(cfg.peppercarrot, c.source_ref, c.language) catch { e => fail Failed { why: e.why } }
+    let total = urls.len().to_i64()
+    let _ = sql"UPDATE chapters SET total = $total WHERE id = ${c.id}".exec()?
+    let pages: Vec<Vec<u8>> = []
+    for url in urls {
+        pages.push(page(url, stop) catch {
+            mangastash.web.Error { why, detail } => fail Failed { why, detail },
+            e => fail e,
+        })
+        let done = pages.len().to_i64()
+        let _ = sql"UPDATE chapters SET done = $done WHERE id = ${c.id}".exec()?
+    }
+    let info = mangastash.packer.Info {
+        series: s.title.clone(),
+        number: c.number.clone(),
+        title: c.title.clone(),
+        writer: s.author.clone(),
+        language: c.language.clone(),
+        web: "https://www.peppercarrot.com",
+        notes: mangastash.peppercarrot.CREDIT,
+    }
+    let data = mangastash.packer.pack(info, pages) catch {
+        mangastash.packer.Error.NotAnImage { page } => fail Failed { why: "Page $page is not an image." },
+        _ => fail Failed { why: "The pages could not be packed." },
+    }
+    let saved = mangastash.library.save(cfg.library, folder, name, data) catch {
+        e => fail Failed { why: "Could not save to the library: $e" }
+    }
+    let _ = sql"UPDATE series SET folder = $folder, in_library = 1, updated_at = ${mangastash.store.now()} WHERE id = ${s.id}".exec()?
+    saved
+}
+
+/// Does the oldest queued download, if there is one. Returns false when the queue is empty. Setting `stop`
+/// ends it after the page it is on; the chapter then keeps its place in the queue.
+pub fn run_one(cfg: Config, stop: std.sync.Atomic<bool>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, mangastash.web.Web } fails { sql.Error } {
+    let next = sql"UPDATE chapters SET state = 'working' WHERE id = (SELECT id FROM chapters WHERE state = 'queued' ORDER BY updated_at, sort LIMIT 1) RETURNING *".returning_opt<mangastash.store.Chapter>()?
+    let .Some(c) = next else { return false }
+    try {
+        let path = fetch(cfg, c, stop)?
+        let _ = sql"UPDATE chapters SET state = 'ready', file = $path, error = '' WHERE id = ${c.id}".exec()?
+    } catch {
+        Failed { why, detail } => {
+            std.sys.Stdio.eprintln("downloads: chapter ${c.number} failed: $why $detail")
+            let _ = sql"UPDATE chapters SET state = 'failed', error = $why WHERE id = ${c.id}".exec()?
+        },
+        Stopping {} => { let _ = sql"UPDATE chapters SET state = 'queued', done = 0 WHERE id = ${c.id}".exec()? },
+        e => fail e,
+    }
+    true
+}
+
+/// Takes a waiting or failed chapter off the list. One that is being fetched finishes.
+pub fn dismiss(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE chapters SET state = 'remote', error = '' WHERE id = $id AND state IN ('queued', 'failed')".exec()?
+}

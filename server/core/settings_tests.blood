@@ -1,0 +1,23 @@
+namespace mangastash.settings
+
+priv fn why(library: str, outside: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    try { set_folders(library, outside)?; "" } catch { Refused { why } => why, e => fail e }
+}
+
+test "folders are checked before they are saved" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs } {
+        mangastash.store.init()?
+        std.sys.Fs.make_dir_all("/media/manga/extra")?
+        std.sys.Fs.make_dir_all("/media/manga2")?
+        assert library_state(get("library")?) == .Unset
+        assert why("media/manga", "")?.contains("full path")
+        assert why("/nowhere", "")?.contains("does not exist")
+        assert why("/media/manga", "/media/manga/extra")?.contains("Jellyfin would see it")
+        assert why("/media/manga", "/media")?.contains("two separate")
+        assert get("library")? == ""
+        assert why("/media/manga", "/media/manga2")? == ""
+        assert get("library")? == "/media/manga" && get("outside")? == "/media/manga2"
+        assert library_state("/media/manga") == .Ready
+        assert library_state("/media/manga2") == .Missing
+    }
+}

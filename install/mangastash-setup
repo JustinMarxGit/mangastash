@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# Things the web console can't do: connecting network shares, and getting back in when locked out.
+#
+#   mangastash-setup                                 menu
+#   mangastash-setup --add-smb NAME //SERVER/SHARE [USER]   connect a Windows/Samba share (password on stdin)
+#   mangastash-setup --add-nfs NAME SERVER:/FOLDER          connect an NFS share
+#   mangastash-setup --list                          show the shares and whether they are connected
+#   mangastash-setup --remove NAME                   disconnect a share (its files stay on the NAS)
+#   mangastash-setup --reset-admin                   put the default login back (admin / mangastash)
+#   mangastash-setup --reconnect                     connect shares that were offline (runs by itself)
+#
+# Shares appear in /mnt/mangastash/NAME. Pick that folder on the Library page of the console.
+set -uo pipefail
+
+TITLE="MangaStash setup"
+
+die() { echo "$*" >&2; exit 1; }
+[[ ${1:-} == -h || ${1:-} == --help ]] && { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+[[ $EUID -eq 0 ]] || die "Run mangastash-setup as root."
+
+unit() { echo "mnt-mangastash-$1.mount"; }
+exists() { [[ -e /etc/systemd/system/mnt-mangastash-$1.mount ]]; }
+connected() { systemctl is-active --quiet "$(unit "$1")"; }
+names() {
+    local f
+    for f in /etc/systemd/system/mnt-mangastash-*.mount; do
+        [[ -f $f ]] || continue
+        f="${f##*/mnt-mangastash-}"
+        echo "${f%.mount}"
+    done
+}
+address_of() { sed -n 's/^What=//p' "/etc/systemd/system/mnt-mangastash-$1.mount" | sed 's/%%/%/g'; }
+# Names end up in file names and unit names, so nothing else is let through
+valid_name() { [[ $1 =~ ^[a-z0-9]{1,30}$ ]] || { echo "Use only small letters and digits for the name, like manga or nas1."; return 1; }; }
+one_line() { [[ $1 != *[[:cntrl:]]* ]] || { echo "That contains a character that can't be used."; return 1; }; }
+
+# connect NAME TYPE ADDRESS OPTIONS: writes the mount, tries it, and undoes it if it fails
+connect() {
+    local name=$1 type=$2 address=$3 options=$4 out probe
+    mkdir -p "/mnt/mangastash/$name"
+    cat >"/etc/systemd/system/mnt-mangastash-$name.mount" <<UNIT
+[Unit]
+Description=MangaStash share $name
+After=network-online.target
+Wants=network-online.target
+
+[Mount]
+What=${address//%/%%}
+Where=/mnt/mangastash/$name
+Type=$type
+Options=$options,nosuid,nodev,noexec,_netdev
+TimeoutSec=30
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    systemctl daemon-reload
+    if ! systemctl start "$(unit "$name")" 2>/dev/null; then
+        out="$(journalctl -u "$(unit "$name")" -n 8 -o cat --no-pager 2>/dev/null | grep -iE 'mount error|mount\.nfs|denied|refused|no route|no such' | head -n 2)"
+        remove "$name" >/dev/null
+        echo "Couldn't connect to $address. ${out:-Check the address, and that the NAS is on.}"
+        return 1
+    fi
+    systemctl enable --quiet "$(unit "$name")" 2>/dev/null
+    probe="/mnt/mangastash/$name/.mangastash-write-test"
+    if runuser -u mangastash -- touch "$probe" 2>/dev/null; then
+        runuser -u mangastash -- rm -f "$probe"
+        echo "Connected. On the Library page of the console, choose the folder /mnt/mangastash/$name (or one inside it)."
+    else
+        echo "Connected, but MangaStash isn't allowed to write there. Give the share's user write access on the NAS. For NFS, let user id $(id -u mangastash) write, or map everyone to a user who may."
+    fi
+}
+
+add_smb() {
+    local name=$1 address=$2 user=$3 password=$4 login
+    valid_name "$name" && one_line "$address$user$password" || return 1
+    ! exists "$name" || { echo "There is already a share called $name."; return 1; }
+    address="${address//\\//}"
+    [[ $address =~ ^//[^/]+/[^/]+ ]] || { echo "Write the address like //192.168.1.10/manga."; return 1; }
+    login=guest
+    if [[ -n $user ]]; then
+        (umask 077 && printf 'username=%s\npassword=%s\n' "$user" "$password" >"/etc/mangastash/creds/$name")
+        login="credentials=/etc/mangastash/creds/$name"
+    fi
+    connect "$name" cifs "${address%/}" "$login,uid=mangastash,gid=mangastash,file_mode=0644,dir_mode=0755,iocharset=utf8"
+}
+
+add_nfs() {
+    local name=$1 address=$2
+    valid_name "$name" && one_line "$address" || return 1
+    ! exists "$name" || { echo "There is already a share called $name."; return 1; }
+    [[ $address =~ ^[^/:]+:/ ]] || { echo "Write the address like 192.168.1.10:/export/manga."; return 1; }
+    connect "$name" nfs "$address" "soft,timeo=100,retrans=3"
+}
+
+remove() {
+    local name=$1
+    valid_name "$name" || return 1
+    exists "$name" || { echo "There is no share called $name."; return 1; }
+    systemctl disable --quiet --now "$(unit "$name")" 2>/dev/null
+    if mountpoint -q "/mnt/mangastash/$name"; then
+        echo "$name is in use. Stop MangaStash first: systemctl stop mangastash"
+        return 1
+    fi
+    rm -f "/etc/systemd/system/mnt-mangastash-${name:?}.mount" "/etc/mangastash/creds/${name:?}"
+    # Only an empty folder goes, so nothing saved while the share was away is lost
+    rmdir "/mnt/mangastash/${name:?}" 2>/dev/null
+    systemctl daemon-reload
+    echo "Removed $name. Its files are still on the NAS."
+}
+
+list() {
+    local name state found=0
+    for name in $(names); do
+        found=1
+        state=offline
+        connected "$name" && state=connected
+        printf '%-12s %-10s %s\n' "$name" "$state" "$(address_of "$name")"
+    done
+    ((found)) || echo "No network shares yet."
+}
+
+reset_admin() {
+    local out status
+    systemctl stop mangastash.service
+    out="$(runuser -u mangastash -- /opt/mangastash/mangastash reset-admin /var/lib/mangastash 2>&1)"
+    status=$?
+    systemctl start mangastash.service
+    echo "$out"
+    return $status
+}
+
+reconnect() {
+    local name
+    for name in $(names); do
+        connected "$name" || systemctl start "$(unit "$name")" 2>/dev/null || true
+    done
+}
+
+case "${1:-}" in
+    --add-smb)
+        [[ $# -ge 3 ]] || die "Usage: mangastash-setup --add-smb NAME //SERVER/SHARE [USER]"
+        password=""
+        [[ -z ${4:-} ]] || IFS= read -r password
+        add_smb "$2" "$3" "${4:-}" "$password"
+        exit ;;
+    --add-nfs)
+        [[ $# -eq 3 ]] || die "Usage: mangastash-setup --add-nfs NAME SERVER:/FOLDER"
+        add_nfs "$2" "$3"
+        exit ;;
+    --remove)
+        [[ $# -eq 2 ]] || die "Usage: mangastash-setup --remove NAME"
+        remove "$2"
+        exit ;;
+    --list) list; exit ;;
+    --reset-admin) reset_admin; exit ;;
+    --reconnect) reconnect; exit 0 ;;
+    "") ;;
+    *) die "Unknown option: $1 (see --help)" ;;
+esac
+
+command -v whiptail >/dev/null || die "whiptail is missing: apt install whiptail"
+msg() { whiptail --title "$TITLE" --msgbox "$1" 14 76; }
+input() { whiptail --title "$TITLE" --inputbox "$1" 11 74 -- "${2:-}" 3>&1 1>&2 2>&3; }
+
+menu_add() {
+    local kind name address user="" password="" out
+    kind="$(whiptail --title "$TITLE" --menu "What kind of share?" 12 74 2 \
+        smb "Windows / Samba (most NAS boxes)" nfs "NFS" 3>&1 1>&2 2>&3)" || return
+    name="$(input "A short name for it, small letters and digits only:" manga)" || return
+    if [[ $kind == smb ]]; then
+        address="$(input "Address of the share, and any folder inside it.\nExample: //192.168.1.10/media/manga" "//")" || return
+        user="$(input "Username on the NAS (empty for a guest share):")" || return
+        if [[ -n $user ]]; then
+            password="$(whiptail --title "$TITLE" --passwordbox "Password for $user:" 10 74 3>&1 1>&2 2>&3)" || return
+        fi
+        whiptail --title "$TITLE" --infobox "Connecting…" 7 40
+        out="$(add_smb "$name" "$address" "$user" "$password")"
+    else
+        address="$(input "Address of the export.\nExample: 192.168.1.10:/mnt/pool/manga")" || return
+        whiptail --title "$TITLE" --infobox "Connecting…" 7 40
+        out="$(add_nfs "$name" "$address")"
+    fi
+    msg "$out"
+}
+
+menu_remove() {
+    local rows=() name
+    for name in $(names); do rows+=("$name" "$(address_of "$name")"); done
+    ((${#rows[@]})) || { msg "No network shares yet."; return; }
+    name="$(whiptail --title "$TITLE" --menu "Disconnect which share? Its files stay on the NAS." 16 76 8 "${rows[@]}" 3>&1 1>&2 2>&3)" || return
+    msg "$(remove "$name")"
+}
+
+while :; do
+    # shellcheck disable=SC1091
+    port="$(. /etc/mangastash/mangastash.env && echo "$MANGASTASH_PORT")"
+    choice="$(whiptail --title "$TITLE" --menu "MangaStash $(cat /opt/mangastash/VERSION): $(systemctl is-active mangastash.service)\nConsole: http://$(hostname -I | awk '{print $1}'):$port" 17 74 6 \
+        add "Connect a network share (NAS)" \
+        list "Show the shares" \
+        remove "Disconnect a share" \
+        admin "Locked out: put the default login back" \
+        exit "Exit" 3>&1 1>&2 2>&3)" || exit 0
+    case "$choice" in
+        add) menu_add ;;
+        list) msg "$(list)" ;;
+        remove) menu_remove ;;
+        admin)
+            whiptail --title "$TITLE" --yesno "Set the admin login back to admin / mangastash?\n\nYou choose a new password when you sign in." 11 74 &&
+                msg "$(reset_admin)" ;;
+        exit) exit 0 ;;
+    esac
+done

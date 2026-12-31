@@ -1,0 +1,138 @@
+/// The database: users, their devices, series and chapters.
+namespace mangastash.store
+
+pub const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    salt TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    role TEXT NOT NULL,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    must_change INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS devices (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS login_failures (
+    username TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS series (
+    id INTEGER PRIMARY KEY,
+    match_key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    author TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    folder TEXT NOT NULL DEFAULT '',
+    cover_url TEXT NOT NULL DEFAULT '',
+    in_library INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS covers (
+    series_id INTEGER PRIMARY KEY REFERENCES series(id) ON DELETE CASCADE,
+    image BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chapters (
+    id INTEGER PRIMARY KEY,
+    series_id INTEGER NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+    chapter_key TEXT NOT NULL,
+    language TEXT NOT NULL,
+    number TEXT NOT NULL,
+    sort REAL NOT NULL,
+    title TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    source_ref TEXT NOT NULL DEFAULT '',
+    file TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL,
+    error TEXT NOT NULL DEFAULT '',
+    done INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (series_id, language, chapter_key)
+);
+"""
+
+@derive(sql.Row, Eq, Show)
+pub struct Series {
+    pub id: i64,
+    pub title: str,
+    pub author: str,
+    pub description: str,
+    pub folder: str,
+    pub cover_url: str,
+}
+
+/// `state` is remote (known, not here), queued, working, ready (`file` is in the library) or failed.
+@derive(sql.Row, Eq, Show)
+pub struct Chapter {
+    pub id: i64,
+    pub series_id: i64,
+    pub language: str,
+    pub number: str,
+    pub title: str,
+    pub source: str,
+    pub source_ref: str,
+    pub file: str,
+    pub state: str,
+    pub error: str,
+    pub done: i64,
+    pub total: i64,
+}
+
+/// Unix time in seconds.
+pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Creates missing tables and puts interrupted downloads back in the queue.
+pub fn init() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+    let _ = sql"UPDATE chapters SET state = 'queued', done = 0 WHERE state = 'working'".exec()?
+}
+
+/// How titles are compared: letters and digits only, lower case, so "Pepper&Carrot" equals "Pepper & Carrot".
+pub fn match_key(title: str) -> str {
+    let lower = std.text.ascii_lower_str(title)
+    let out = std.bytes.Bytes.new()
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b >= 128 { out.push_byte(b) }
+    }
+    out.to_str() ?? lower
+}
+
+/// The series with this title, added if it is new.
+pub fn ensure_series(title: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = match_key(title)
+    if sql"SELECT id FROM series WHERE match_key = $key".scalar_opt<i64>()? is .Some(id) { return id }
+    let at = now()
+    sql"INSERT INTO series (match_key, title, updated_at) VALUES ($key, $title, $at) RETURNING id".scalar<i64>()?
+}
+
+/// The chapter of a series with this key and language, added if it is new.
+pub fn ensure_chapter(series: i64, key: str, language: str, number: str, title: str) -> i64
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let found = sql"SELECT id FROM chapters WHERE series_id = $series AND language = $language AND chapter_key = $key".scalar_opt<i64>()?
+    if found is .Some(id) { return id }
+    let at = now()
+    let sort = mangastash.chapters.sort_value(number)
+    sql"INSERT INTO chapters (series_id, chapter_key, language, number, sort, title, state, updated_at) VALUES ($series, $key, $language, $number, $sort, $title, 'remote', $at) RETURNING id".scalar<i64>()?
+}
+
+pub fn chapter(id: i64) -> Option<Chapter> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM chapters WHERE id = $id".query_opt<Chapter>()?
+}
+
+pub fn series(id: i64) -> Option<Series> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM series WHERE id = $id".query_opt<Series>()?
+}
